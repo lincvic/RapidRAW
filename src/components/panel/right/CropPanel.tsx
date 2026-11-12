@@ -43,6 +43,7 @@ import {
   calculateCenteredCrop,
   getOrientedDimensions,
   MAX_FINE_ROTATION,
+  resetCropAdjustments,
   resolveAspectRatio,
 } from '../../../utils/cropUtils';
 import { Crop } from 'react-image-crop';
@@ -263,34 +264,7 @@ export default function CropPanel() {
     setOverlay('thirds');
 
     const defaults = await getOpenImageDefaults();
-    setAdjustments((prev: Adjustments) => ({
-      ...prev,
-      aspectRatio: defaults.aspectRatio,
-      crop: defaults.crop,
-      flipHorizontal: defaults.flipHorizontal ?? false,
-      flipVertical: defaults.flipVertical ?? false,
-      orientationSteps: defaults.orientationSteps ?? 0,
-      rotation: defaults.rotation ?? 0,
-      transformDistortion: defaults.transformDistortion ?? 0,
-      transformVertical: defaults.transformVertical ?? 0,
-      transformHorizontal: defaults.transformHorizontal ?? 0,
-      transformRotate: defaults.transformRotate ?? 0,
-      transformAspect: defaults.transformAspect ?? 0,
-      transformScale: defaults.transformScale ?? 100,
-      transformXOffset: defaults.transformXOffset ?? 0,
-      transformYOffset: defaults.transformYOffset ?? 0,
-      guidedPerspective: defaults.guidedPerspective,
-      lensMaker: defaults.lensMaker,
-      lensModel: defaults.lensModel,
-      lensDistortionAmount: defaults.lensDistortionAmount,
-      lensVignetteAmount: defaults.lensVignetteAmount,
-      lensTcaAmount: defaults.lensTcaAmount,
-      lensDistortionEnabled: defaults.lensDistortionEnabled,
-      lensTcaEnabled: defaults.lensTcaEnabled,
-      lensVignetteEnabled: defaults.lensVignetteEnabled,
-      lensCorrectionMode: defaults.lensCorrectionMode,
-      lensNoZoomOut: defaults.lensNoZoomOut,
-    }));
+    setAdjustments((prev: Adjustments) => resetCropAdjustments(prev, defaults));
     setResetCount((count) => count + 1);
   };
 

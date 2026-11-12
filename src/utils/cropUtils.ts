@@ -1,10 +1,92 @@
-import { Crop } from 'react-image-crop';
+import type { Crop, PercentCrop } from 'react-image-crop';
+import { INITIAL_ADJUSTMENTS, type Adjustments } from './adjustments';
 
 // aspectRatio 0 locks the crop to the image's own ratio, null leaves it free.
 // 0 is the default, because the image ratio differs per image and cannot be stored as one number.
 export const ORIGINAL_RATIO = 0;
 
 export const MAX_FINE_ROTATION = 45;
+
+export interface CropSynchronizationParams {
+  session: number;
+  rotation: number;
+  aspectRatio: number | null;
+  orientationSteps: number;
+}
+
+interface CropSynchronizationSeed {
+  params: CropSynchronizationParams;
+  overlay: PercentCrop | null;
+}
+
+export function resetCropAdjustments(
+  adjustments: Adjustments,
+  defaults: Adjustments = INITIAL_ADJUSTMENTS,
+): Adjustments {
+  return {
+    ...adjustments,
+    aspectRatio: ORIGINAL_RATIO,
+    crop: null,
+    flipHorizontal: defaults.flipHorizontal ?? false,
+    flipVertical: defaults.flipVertical ?? false,
+    orientationSteps: defaults.orientationSteps ?? 0,
+    rotation: defaults.rotation ?? 0,
+    transformDistortion: defaults.transformDistortion ?? 0,
+    transformVertical: defaults.transformVertical ?? 0,
+    transformHorizontal: defaults.transformHorizontal ?? 0,
+    transformRotate: defaults.transformRotate ?? 0,
+    transformAspect: defaults.transformAspect ?? 0,
+    transformScale: defaults.transformScale ?? 100,
+    transformXOffset: defaults.transformXOffset ?? 0,
+    transformYOffset: defaults.transformYOffset ?? 0,
+    guidedPerspective: defaults.guidedPerspective,
+    lensMaker: defaults.lensMaker,
+    lensModel: defaults.lensModel,
+    lensDistortionAmount: defaults.lensDistortionAmount,
+    lensVignetteAmount: defaults.lensVignetteAmount,
+    lensTcaAmount: defaults.lensTcaAmount,
+    lensDistortionEnabled: defaults.lensDistortionEnabled,
+    lensTcaEnabled: defaults.lensTcaEnabled,
+    lensVignetteEnabled: defaults.lensVignetteEnabled,
+    lensCorrectionMode: defaults.lensCorrectionMode,
+    lensNoZoomOut: defaults.lensNoZoomOut,
+  };
+}
+
+export function localCropOverlay(crop: Crop | null, canvasWidth: number, canvasHeight: number): PercentCrop | null {
+  if (!Number.isFinite(canvasWidth) || canvasWidth <= 0 || !Number.isFinite(canvasHeight) || canvasHeight <= 0) {
+    return null;
+  }
+
+  if (crop === null) {
+    return { unit: '%', x: 0, y: 0, width: 100, height: 100 };
+  }
+
+  return {
+    unit: '%',
+    x: (crop.x / canvasWidth) * 100,
+    y: (crop.y / canvasHeight) * 100,
+    width: (crop.width / canvasWidth) * 100,
+    height: (crop.height / canvasHeight) * 100,
+  };
+}
+
+export function getCropSynchronizationSeed(
+  previous: CropSynchronizationParams | null,
+  current: CropSynchronizationParams,
+  crop: Crop | null,
+  canvasWidth: number,
+  canvasHeight: number,
+): CropSynchronizationSeed | null {
+  if (crop === null || previous?.session === current.session) {
+    return null;
+  }
+
+  return {
+    params: current,
+    overlay: localCropOverlay(crop, canvasWidth, canvasHeight),
+  };
+}
 
 export function resolveAspectRatio(
   aspectRatio: number | null,

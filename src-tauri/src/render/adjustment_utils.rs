@@ -314,7 +314,7 @@ pub fn base_look(
         None if uses_baseline_exposure(adjustments) => {
             as_shot.exposure.compensation(render.baseline)
         }
-        None => 0.0,
+        None => as_shot.exposure.legacy_compensation(render.baseline),
     };
     BaseLook {
         agx,

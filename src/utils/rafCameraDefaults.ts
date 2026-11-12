@@ -9,29 +9,21 @@ import type {
 import { IMAGE_SOURCE_KINDS } from '../types/imageLoading';
 import { normalizeLoadedAdjustments, type Adjustments } from './adjustments';
 
-const deepClone = <T>(value: T): T => {
-  if (Array.isArray(value)) {
-    return value.map((item) => deepClone(item)) as T;
-  }
-
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, deepClone(item)])) as T;
-  }
-
-  return value;
-};
-
 interface ValidCameraFraming {
   crop: CameraPixelCrop;
   aspectRatio: number;
+  canvas: { width: number; height: number } | null;
 }
+
+const positiveDimension = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
 
 const validCameraFraming = (cameraDefaults: unknown): ValidCameraFraming | null => {
   if (cameraDefaults === null || typeof cameraDefaults !== 'object') {
     return null;
   }
 
-  const { crop, aspectRatio } = cameraDefaults as Partial<CameraDefaults>;
+  const { crop, aspectRatio, canvasWidth, canvasHeight } = cameraDefaults as Partial<CameraDefaults>;
 
   if (
     crop === null ||
@@ -51,8 +43,38 @@ const validCameraFraming = (cameraDefaults: unknown): ValidCameraFraming | null 
     return null;
   }
 
-  return { crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height }, aspectRatio };
+  const canvas =
+    positiveDimension(canvasWidth) && positiveDimension(canvasHeight)
+      ? { width: canvasWidth, height: canvasHeight }
+      : null;
+  return { crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height }, aspectRatio, canvas };
 };
+
+/** Relative difference between aspect ratios still treated as the same framing. */
+const CAMERA_CANVAS_ASPECT_TOLERANCE = 0.01;
+
+/**
+ * Whether developed pixels are a uniform scaling of the camera canvas, the only images camera coordinates fit.
+ *
+ * The backend applies the same rule. Another RAW engine, such as the optional Apple RAW development, may frame the
+ * image itself; its pixels then keep their own framing instead of being cropped with RAF coordinates. Without a
+ * known canvas the framing is trusted, as before canvas dimensions were reported.
+ */
+function matchesCameraCanvas(
+  canvas: { width: number; height: number } | null,
+  image: Partial<Pick<LoadImageResult, 'width' | 'height'>>,
+): boolean {
+  if (canvas === null) {
+    return true;
+  }
+  const { width, height } = image;
+  if (!positiveDimension(width) || !positiveDimension(height)) {
+    return false;
+  }
+  const canvasAspect = canvas.width / canvas.height;
+  const imageAspect = width / height;
+  return Math.abs(imageAspect / canvasAspect - 1) <= CAMERA_CANVAS_ASPECT_TOLERANCE;
+}
 
 /**
  * Builds the provisional editor state from a load_metadata response.
@@ -65,10 +87,12 @@ export function initializeAdjustmentLoad(metadata: LoadMetadataResult): {
   adjustments: Adjustments;
   context: AdjustmentLoadContext;
 } {
-  const persistedAdjustments: PersistedAdjustments = deepClone(metadata.adjustments);
+  const persistedAdjustments: PersistedAdjustments = metadata.cameraDefaultsEligible
+    ? null
+    : structuredClone(metadata.adjustments);
   const noCameraBaseline = normalizeLoadedAdjustments(metadata.adjustments);
-  const adjustments = deepClone(noCameraBaseline);
-  const cameraFraming = metadata.adjustments === null ? validCameraFraming(metadata.cameraDefaults) : null;
+  const adjustments = structuredClone(noCameraBaseline);
+  const cameraFraming = persistedAdjustments === null ? validCameraFraming(metadata.cameraDefaults) : null;
 
   if (cameraFraming !== null) {
     const { crop, aspectRatio } = cameraFraming;
@@ -80,10 +104,11 @@ export function initializeAdjustmentLoad(metadata: LoadMetadataResult): {
     adjustments,
     context: {
       persistedAdjustments,
-      noCameraBaseline: deepClone(noCameraBaseline),
-      effectiveBaseline: deepClone(adjustments),
+      noCameraBaseline,
+      effectiveBaseline: structuredClone(adjustments),
       injectedCrop: cameraFraming !== null,
       injectedAspectRatio: cameraFraming !== null,
+      cameraCanvas: cameraFraming?.canvas ?? null,
       sourceKind: null,
       reconciled: false,
       dirty: false,
@@ -94,33 +119,38 @@ export function initializeAdjustmentLoad(metadata: LoadMetadataResult): {
 /**
  * Reconciles the provisional state with the authoritative load_image source kind.
  *
- * Camera framing is only valid for developed RAW pixels. For an embedded preview or non-RAW source both injected
- * fields are restored together from the no-camera baseline, whose original-ratio lock resolves against the
- * dimensions load_image reported rather than the RAF canvas. Persisted adjustment objects are never touched.
+ * Camera framing is only valid for developed RAW pixels that are a uniform scaling of the camera canvas. Otherwise,
+ * as for an embedded preview or non-RAW source, both injected fields are restored together from the no-camera
+ * baseline, whose original-ratio lock resolves against the dimensions load_image reported rather than the RAF
+ * canvas. Persisted adjustment objects are never touched.
  */
 export function reconcileAdjustmentLoad(
   provisional: Adjustments,
   context: AdjustmentLoadContext,
-  image: Pick<LoadImageResult, 'source_kind'>,
+  image: Pick<LoadImageResult, 'source_kind'> & Partial<Pick<LoadImageResult, 'width' | 'height'>>,
 ): { adjustments: Adjustments; context: AdjustmentLoadContext } {
-  const noCameraBaseline = deepClone(context.noCameraBaseline);
+  const { noCameraBaseline } = context;
   const isLiteralNullLoad = context.persistedAdjustments === null;
-  const adjustments = deepClone(provisional);
+  const adjustments = structuredClone(provisional);
   const hasCompleteInjection = context.injectedCrop && context.injectedAspectRatio;
-  const keepCameraFraming = image.source_kind === IMAGE_SOURCE_KINDS.DevelopedRaw && hasCompleteInjection;
+  const keepCameraFraming =
+    image.source_kind === IMAGE_SOURCE_KINDS.DevelopedRaw &&
+    hasCompleteInjection &&
+    matchesCameraCanvas(context.cameraCanvas ?? null, image);
 
   if (isLiteralNullLoad && !keepCameraFraming) {
-    adjustments.crop = deepClone(noCameraBaseline.crop);
+    adjustments.crop = structuredClone(noCameraBaseline.crop);
     adjustments.aspectRatio = noCameraBaseline.aspectRatio;
   }
 
   return {
     adjustments,
     context: {
-      ...deepClone(context),
-      persistedAdjustments: deepClone(context.persistedAdjustments),
-      noCameraBaseline,
-      effectiveBaseline: deepClone(adjustments),
+      ...context,
+      cameraCanvas: structuredClone(context.cameraCanvas),
+      persistedAdjustments: structuredClone(context.persistedAdjustments),
+      noCameraBaseline: structuredClone(noCameraBaseline),
+      effectiveBaseline: structuredClone(adjustments),
       sourceKind: image.source_kind,
       reconciled: true,
       dirty: false,
@@ -172,7 +202,7 @@ export function structurallyEqual(left: unknown, right: unknown): boolean {
 
 export function markAdjustmentLoadDirty(context: AdjustmentLoadContext): AdjustmentLoadContext {
   return {
-    ...deepClone(context),
+    ...structuredClone(context),
     dirty: true,
   };
 }
@@ -185,7 +215,7 @@ export function markAdjustmentLoadDirty(context: AdjustmentLoadContext): Adjustm
  * so undoing back to an untouched image never materializes camera defaults. Any other dirty state writes the
  * complete effective adjustments.
  */
-export function adjustmentsForPersistence(
+export function persistenceSource(
   context: AdjustmentLoadContext | null,
   current: Adjustments,
 ): PersistedAdjustments | undefined {
@@ -193,9 +223,12 @@ export function adjustmentsForPersistence(
     return undefined;
   }
 
-  if (structurallyEqual(current, context.effectiveBaseline)) {
-    return deepClone(context.persistedAdjustments);
-  }
+  return structurallyEqual(current, context.effectiveBaseline) ? context.persistedAdjustments : current;
+}
 
-  return deepClone(current);
+export function adjustmentsForPersistence(
+  context: AdjustmentLoadContext | null,
+  current: Adjustments,
+): PersistedAdjustments | undefined {
+  return structuredClone(persistenceSource(context, current));
 }

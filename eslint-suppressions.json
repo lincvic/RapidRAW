@@ -1,7 +1,7 @@
 {
   "src/App.tsx": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 8
+      "count": 7
     }
   },
   "src/components/adjustments/AdjustmentSection.tsx": {
@@ -29,11 +29,6 @@
       "count": 11
     }
   },
-  "src/components/managers/ImageLoaderManager.tsx": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 1
-    }
-  },
   "src/components/managers/ImageProcessingManager.tsx": {
     "@typescript-eslint/no-explicit-any": {
       "count": 2
@@ -46,7 +41,7 @@
   },
   "src/components/modals/CollageModal.tsx": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 3
+      "count": 2
     }
   },
   "src/components/modals/ConfigurePresetModal.tsx": {
@@ -91,7 +86,7 @@
   },
   "src/components/panel/Editor.tsx": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 15
+      "count": 14
     }
   },
   "src/components/panel/Filmstrip.tsx": {
@@ -251,12 +246,12 @@
   },
   "src/hooks/useAppNavigation.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 8
+      "count": 3
     }
   },
   "src/hooks/useEditorActions.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 9
+      "count": 4
     }
   },
   "src/hooks/useFileOperations.ts": {
@@ -264,14 +259,9 @@
       "count": 4
     }
   },
-  "src/hooks/useImageLoader.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 4
-    }
-  },
   "src/hooks/useImageProcessing.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 3
+      "count": 2
     }
   },
   "src/hooks/useKeyboardShortcuts.ts": {
@@ -344,14 +334,9 @@
       "count": 2
     }
   },
-  "src/utils/ImageLRUCache.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 3
-    }
-  },
   "src/utils/adjustments.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 10
+      "count": 9
     }
   },
   "src/utils/backendPayload.ts": {

@@ -1,3 +1,4 @@
+import type { ImageSourceKind } from './imageLoading';
 import type { ActiveChannel, Adjustments } from '../utils/adjustments';
 import type { WhiteBalance } from '../utils/whiteBalance';
 import type { Folder } from './library';
@@ -38,6 +39,7 @@ export interface SelectedImage {
   metadata?: any;
   original_base64?: string;
   path: string;
+  sourceKind?: ImageSourceKind | null;
   thumbnailUrl: string;
   width: number;
 }

@@ -22,6 +22,7 @@ macro_rules! cli_eprintln {
 mod adjustments;
 mod ai;
 mod app;
+mod camera_defaults;
 mod catalog;
 mod decode;
 mod effects;
@@ -32,6 +33,7 @@ mod masks;
 mod merge;
 mod metadata;
 mod platform;
+mod raf_framing;
 mod render;
 mod retouch;
 mod video;

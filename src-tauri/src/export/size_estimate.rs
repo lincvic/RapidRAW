@@ -3,7 +3,7 @@ use crate::app::settings::{AppSettings, load_settings};
 use crate::app::state::AppState;
 use crate::decode::as_shot::as_shot;
 use crate::decode::formats::is_raw_file;
-use crate::decode::image_loader::{gain_layer_for, load_base_image_from_bytes};
+use crate::decode::image_loader::{gain_layer_for, load_base_image_with_source_from_bytes};
 use crate::export::encode::encode_image_to_bytes;
 use crate::export::gain_map;
 use crate::export::geometry::{compute_export_output_size, upscale_factor};
@@ -240,12 +240,6 @@ pub async fn estimate_export_sizes(
         (preview_byte_size as f64 * pixel_ratio) as usize
     } else {
         let metadata = crate::metadata::sidecar::load_sidecar(&sidecar_path);
-        let mut js_adjustments = crate::adjustments::develop_defaults::resolve(
-            &metadata.adjustments,
-            Path::new(&source_path_str),
-        )
-        .into_owned();
-
         const ESTIMATE_DIM: u32 = 1280;
 
         let file_slice: Vec<u8>;
@@ -261,9 +255,21 @@ pub async fn estimate_export_sizes(
             }
         };
 
-        let original_image =
-            load_base_image_from_bytes(file_data, &source_path_str, true, &settings, None)
-                .map_err(|e| e.to_string())?;
+        let loaded = load_base_image_with_source_from_bytes(
+            file_data,
+            &source_path_str,
+            true,
+            &settings,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let original_image = loaded.image;
+        let mut js_adjustments = crate::camera_defaults::persisted_render_adjustments(
+            &source_path,
+            &metadata.adjustments,
+            loaded.source_kind,
+            None,
+        );
 
         let raw_scale_factor = if is_raw {
             crate::decode::raw_processing::get_fast_demosaic_scale_factor(

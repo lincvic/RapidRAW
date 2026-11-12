@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use image::{DynamicImage, ImageBuffer, Luma};
+use image::{DynamicImage, GenericImageView, ImageBuffer, Luma};
 use serde_json::Value;
 use tauri::Emitter;
 use tauri::Manager;
@@ -580,13 +580,18 @@ pub(crate) async fn export_images_impl(
                 let is_raw = is_raw_file(&source_path_str);
                 let load_adjustments = || -> Result<_, String> {
                     let sidecar = crate::metadata::sidecar::load_sidecar(&sidecar_path);
+                    let mut use_camera_defaults = false;
                     let mut js_adjustments = match &adjustments_mode {
                         ExportAdjustmentsMode::UseSidecars {
                             active_adjustments, ..
                         } => match active_adjustments.as_ref().filter(|_| is_current_edit) {
                             Some(adj) => adj.clone(),
-                            None => develop_defaults::resolve(&sidecar.adjustments, &source_path)
-                                .into_owned(),
+                            None => {
+                                use_camera_defaults = sidecar.adjustments.is_null()
+                                    && crate::camera_defaults::is_raf(&source_path);
+                                develop_defaults::resolve(&sidecar.adjustments, &source_path)
+                                    .into_owned()
+                            }
                         },
                         ExportAdjustmentsMode::GlobalOverride(adj) => {
                             let mut adj = adj.clone();
@@ -617,7 +622,14 @@ pub(crate) async fn export_images_impl(
                                 &export_xmp,
                             )
                         });
-                    Ok((js_adjustments, export_xmp, fingerprint))
+                    let fingerprint = fingerprint.map(|key| {
+                        if use_camera_defaults {
+                            format!("raf-camera-framing-v1:{key}")
+                        } else {
+                            key
+                        }
+                    });
+                    Ok((js_adjustments, export_xmp, fingerprint, use_camera_defaults))
                 };
 
                 let is_unchanged = |fingerprint: &Option<String>| {
@@ -648,10 +660,11 @@ pub(crate) async fn export_images_impl(
                     loaded = None;
                 }
 
-                let (js_adjustments, export_xmp, fingerprint) = match loaded {
-                    Some(prepared) => prepared,
-                    None => load_adjustments()?,
-                };
+                let (mut js_adjustments, export_xmp, fingerprint, use_camera_defaults) =
+                    match loaded {
+                        Some(prepared) => prepared,
+                        None => load_adjustments()?,
+                    };
                 if is_unchanged(&fingerprint) {
                     return skip();
                 }
@@ -724,15 +737,30 @@ pub(crate) async fn export_images_impl(
                         return Err("Export cancelled".to_string());
                     };
 
-                    let (source_image, source_image_path) = match &loaded_image {
-                        Some(loaded_image) => {
-                            (Arc::clone(&loaded_image.image), loaded_image.path.as_str())
-                        }
-                        None => (
-                            Arc::new(load_export_source_image(&source_path_str, &settings)?),
-                            source_path_str.as_str(),
+                    let (source_image, source_image_path, source_kind) = match &loaded_image {
+                        Some(loaded_image) => (
+                            Arc::clone(&loaded_image.image),
+                            loaded_image.path.as_str(),
+                            loaded_image.source_kind,
                         ),
+                        None => {
+                            let loaded = load_export_source_image(&source_path_str, &settings)?;
+                            (
+                                Arc::new(loaded.image),
+                                source_path_str.as_str(),
+                                loaded.source_kind,
+                            )
+                        }
                     };
+                    if use_camera_defaults {
+                        js_adjustments = crate::camera_defaults::persisted_render_adjustments(
+                            &source_path,
+                            &Value::Null,
+                            source_kind,
+                            Some(source_image.dimensions()),
+                        );
+                        hydrate_adjustments(&state, &mut js_adjustments);
+                    }
                     if is_current_edit {
                         wait_for_ai_bases(
                             &app_handle_clone,

@@ -1,5 +1,6 @@
 use crate::app::settings::{AppSettings, load_settings};
 use crate::app::state::{AppState, ThumbnailSource};
+use crate::camera_defaults::ImageSourceKind;
 use crate::catalog::index::rows::Stamp;
 use crate::decode::as_shot::as_shot;
 use crate::decode::formats::{is_raw_file, is_video_file, is_video_project_file, may_have_alpha};
@@ -67,8 +68,15 @@ pub fn thumbnail_render_key(settings: &AppSettings, is_raw: bool) -> String {
     )
 }
 
+const CAMERA_FRAMING_THUMBNAIL_SALT: &[u8] = b"raf-camera-framing-v1";
+
+fn is_unedited_raf(source_path: &Path, adjustments: Option<&serde_json::Value>) -> bool {
+    adjustments.is_none_or(serde_json::Value::is_null)
+        && crate::camera_defaults::is_raf(source_path)
+}
+
 pub fn thumbnail_adjustments(metadata: Option<&ImageMetadata>, source_path: &Path) -> Vec<u8> {
-    match metadata {
+    let mut bytes = match metadata {
         Some(metadata) => serde_json::to_vec(&crate::adjustments::develop_defaults::resolve(
             &metadata.adjustments,
             source_path,
@@ -81,7 +89,11 @@ pub fn thumbnail_adjustments(metadata: Option<&ImageMetadata>, source_path: &Pat
             .unwrap_or_default()
         }
         None => Vec::new(),
+    };
+    if is_unedited_raf(source_path, metadata.map(|m| &m.adjustments)) {
+        bytes.extend_from_slice(CAMERA_FRAMING_THUMBNAIL_SALT);
     }
+    bytes
 }
 
 pub fn thumbnail_cache_key(
@@ -200,10 +212,27 @@ pub(crate) fn try_load_embedded_raw_preview(
     )
 }
 
+#[derive(Clone, Copy)]
+pub struct PreloadedImage<'a> {
+    pub image: &'a DynamicImage,
+    pub source_kind: ImageSourceKind,
+    pub resolution_scale: f32,
+}
+
+impl<'a> PreloadedImage<'a> {
+    pub fn full_resolution(image: &'a DynamicImage, source_kind: ImageSourceKind) -> Self {
+        Self {
+            image,
+            source_kind,
+            resolution_scale: 1.0,
+        }
+    }
+}
+
 pub fn generate_thumbnail_data(
     path_str: &str,
     gpu_context: Option<&GpuContext>,
-    preloaded_image: Option<&DynamicImage>,
+    preloaded_image: Option<PreloadedImage<'_>>,
     app_handle: &AppHandle,
 ) -> anyhow::Result<DynamicImage> {
     let metadata = read_thumbnail_metadata(path_str, app_handle);
@@ -236,7 +265,9 @@ pub(crate) fn read_thumbnail_metadata(
         let mut metadata = fs::read_to_string(&sidecar_path)
             .ok()
             .and_then(|content| crate::metadata::sidecar::parse_sidecar(&content));
-        resolve_unedited_metadata(&mut metadata, path_str);
+        if is_video_file(&source_path) {
+            resolve_unedited_metadata(&mut metadata, path_str);
+        }
         metadata
     }
 }
@@ -255,7 +286,7 @@ fn resolve_unedited_metadata(metadata: &mut Option<ImageMetadata>, path_str: &st
 fn generate_thumbnail_data_with_metadata(
     path_str: &str,
     gpu_context: Option<&GpuContext>,
-    preloaded_image: Option<&DynamicImage>,
+    preloaded_image: Option<PreloadedImage<'_>>,
     app_handle: &AppHandle,
     metadata: Option<&ImageMetadata>,
     settings: &AppSettings,
@@ -265,6 +296,23 @@ fn generate_thumbnail_data_with_metadata(
     let source_path_str = source_path.to_string_lossy().to_string();
     let is_raw = is_raw_file(&source_path_str);
 
+    let camera_defaults_eligible = is_unedited_raf(&source_path, metadata.map(|m| &m.adjustments));
+    let preloaded_scale = preloaded_image.map_or(1.0, |p| p.resolution_scale);
+    let mut source_kind = preloaded_image.map(|p| p.source_kind);
+    let preloaded_image = preloaded_image.map(|p| p.image);
+    let resolved;
+    let metadata = if metadata
+        .is_none_or(|m| crate::render::adjustment_utils::is_unedited(&m.adjustments))
+        && crate::adjustments::develop_defaults::is_customized(&source_path)
+    {
+        resolved = ImageMetadata {
+            adjustments: crate::render::adjustment_utils::default_adjustments(&source_path),
+            ..Default::default()
+        };
+        Some(&resolved)
+    } else {
+        metadata
+    };
     let null_adjustments = serde_json::Value::Null;
     let adjustments = metadata.map_or(&null_adjustments, |m| &m.adjustments);
     let prepared_base = preloaded_image
@@ -277,6 +325,9 @@ fn generate_thumbnail_data_with_metadata(
         || (crate::adjustments::develop_defaults::only_matches_camera(&source_path)
             && is_default_adjustments(adjustments, &source_path));
     let untouched = || {
+        if !camera_defaults_eligible && crate::camera_defaults::is_raf(&source_path) {
+            return false;
+        }
         plain
             || (crate::adjustments::develop_defaults::keeps_embedded_preview(&source_path)
                 && is_default_adjustments(adjustments, &source_path))
@@ -348,12 +399,14 @@ fn generate_thumbnail_data_with_metadata(
             let _decode_reservation;
             let composite_image: Cow<DynamicImage> = if let Some(cached) = &prepared_base {
                 if let Some(img) = preloaded_image {
-                    raw_scale_factor = crate::ai::upscale::scale_between(img, cached);
+                    raw_scale_factor =
+                        crate::ai::upscale::scale_between(img, cached) * preloaded_scale;
                 }
                 Cow::Borrowed(cached)
             } else if let Some(img) = preloaded_image {
                 let prepared = image_loader::prepare_base_image(img, &source_path_str, adjustments);
-                raw_scale_factor = crate::ai::upscale::scale_between(img, &prepared);
+                raw_scale_factor =
+                    crate::ai::upscale::scale_between(img, &prepared) * preloaded_scale;
                 prepared
             } else {
                 if let Some(before_decode) = before_decode.filter(|_| !is_video_file(&source_path))
@@ -386,7 +439,7 @@ fn generate_thumbnail_data_with_metadata(
 
                 _decode_reservation =
                     reserve_thumbnail_decode(&state, &source_path, file_slice, is_raw);
-                let (img, upscale) = image_loader::load_and_prepare(
+                let (img, upscale, loaded_kind) = image_loader::load_and_prepare(
                     file_slice,
                     &source_path_str,
                     adjustments,
@@ -396,6 +449,7 @@ fn generate_thumbnail_data_with_metadata(
                 )?;
                 crate::decode::as_shot::as_shot_from_bytes(&source_path_str, file_slice);
 
+                source_kind = Some(loaded_kind);
                 raw_scale_factor = upscale;
                 Cow::Owned(img)
             };
@@ -445,6 +499,7 @@ fn generate_thumbnail_data_with_metadata(
 
             let base = Arc::new(ThumbnailSource {
                 hash: base_cache_hash,
+                source_kind: source_kind.unwrap(),
                 image: Arc::new(working_image),
                 original_dims,
                 full_max_dim,
@@ -468,7 +523,13 @@ fn generate_thumbnail_data_with_metadata(
 
         let adjustments =
             crate::masks::anchor::anchored(&meta.adjustments, path_str, base.original_dims);
-        let (transform, total_scale) = thumbnail_transform(&base);
+        let (mut transform, total_scale) = thumbnail_transform(&base);
+        if camera_defaults_eligible && base.source_kind == ImageSourceKind::DevelopedRaw {
+            let defaults = crate::camera_defaults::camera_defaults_for_path(&source_path);
+            let (width, height) = transform.working_size(base.image.dimensions());
+            transform.frame.crop =
+                crate::camera_defaults::scaled_camera_crop(&defaults, width, height);
+        }
         let source_id = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hash::hash(&(path_str, base.hash), &mut hasher);
@@ -601,7 +662,7 @@ fn generate_thumbnail_data_with_metadata(
             )
             .map(|image| checkered(image, &source_path, thumbnail_size));
         }
-        let (image, _) = image_loader::load_and_prepare(
+        let (image, _, loaded_kind) = image_loader::load_and_prepare(
             file_slice,
             &source_path_str,
             adjustments,
@@ -609,13 +670,21 @@ fn generate_thumbnail_data_with_metadata(
             settings,
             None,
         )?;
+        source_kind = Some(loaded_kind);
         if plain {
             crate::decode::as_shot::as_shot_from_bytes(&source_path_str, file_slice);
         }
         Cow::Owned(image)
     };
 
-    let mut owned_image = final_image.into_owned();
+    let mut owned_image = if camera_defaults_eligible
+        && let Some(kind) = source_kind
+        && let Some(framed) = camera_framed_thumbnail(&source_path, &final_image, kind)
+    {
+        framed
+    } else {
+        final_image.into_owned()
+    };
     if plain {
         owned_image = render_unedited(owned_image, &source_path_str, adjustments, settings, is_raw);
     }
@@ -624,6 +693,22 @@ fn generate_thumbnail_data_with_metadata(
 
     let fallback_orientation_steps = adjustments["orientationSteps"].as_u64().unwrap_or(0) as u8;
     Ok(apply_coarse_rotation(Cow::Owned(owned_image), fallback_orientation_steps).into_owned())
+}
+
+pub(crate) fn camera_framed_thumbnail(
+    source_path: &Path,
+    image: &DynamicImage,
+    source_kind: ImageSourceKind,
+) -> Option<DynamicImage> {
+    if source_kind != ImageSourceKind::DevelopedRaw || !is_raw_file(source_path) {
+        return None;
+    }
+    let defaults = crate::camera_defaults::camera_defaults_for_path(source_path);
+    let crop =
+        crate::camera_defaults::scaled_camera_crop(&defaults, image.width(), image.height())?;
+    let (x, y, width, height) =
+        crate::render::geometry::crop_rect(&crop, (image.width(), image.height()))?;
+    Some(image.crop_imm(x, y, width, height))
 }
 
 pub(crate) fn render_unedited(
@@ -718,13 +803,13 @@ fn read_thumbnail_sidecar(
         enqueue_metadata(app_handle, path_str.to_string(), source_path, sidecar_path);
         return (None, 0, false, Vec::new());
     }
-    let mut metadata = fs::read_to_string(&sidecar_path)
+    let metadata = fs::read_to_string(&sidecar_path)
         .ok()
         .and_then(|content| crate::metadata::sidecar::parse_sidecar(&content));
     let adjustments_bytes = thumbnail_adjustments(metadata.as_ref(), &source_path);
     let (rating, is_edited) = match &metadata {
         Some(meta) => {
-            let is_raw = crate::decode::formats::is_raw_file(path_str);
+            let is_raw = is_raw_file(&source_path);
             let tm = resolve_tonemapper_override(settings, is_raw);
             (
                 meta.meta.rating,
@@ -733,7 +818,6 @@ fn read_thumbnail_sidecar(
         }
         None => (0, false),
     };
-    resolve_unedited_metadata(&mut metadata, path_str);
     (metadata, rating, is_edited, adjustments_bytes)
 }
 
@@ -819,7 +903,7 @@ pub fn generate_single_thumbnail_and_cache(
     path_str: &str,
     thumb_cache_dir: &Path,
     gpu_context: Option<&GpuContext>,
-    preloaded_image: Option<&DynamicImage>,
+    preloaded_image: Option<PreloadedImage<'_>>,
     force_regenerate: bool,
     app_handle: &AppHandle,
     settings: &AppSettings,
@@ -1325,4 +1409,28 @@ pub(crate) fn regenerate_thumbnails(
 
         increment_thumbnail_progress(&state, app_handle);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn only_unedited_raf_thumbnails_change_cache_keys() {
+        let raf = Path::new("/photos/DSCF0001.RAF");
+        assert!(is_unedited_raf(raf, Some(&Value::Null)));
+        assert!(is_unedited_raf(raf, None));
+        assert!(is_unedited_raf(
+            Path::new("/photos/dscf0001.raf"),
+            Some(&Value::Null)
+        ));
+
+        assert!(!is_unedited_raf(raf, Some(&json!({}))));
+        assert!(!is_unedited_raf(raf, Some(&json!({"crop": null}))));
+        assert!(!is_unedited_raf(
+            Path::new("/photos/IMG_0001.CR3"),
+            Some(&Value::Null)
+        ));
+    }
 }

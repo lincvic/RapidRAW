@@ -1,5 +1,6 @@
 use crate::adjustments::develop_defaults;
 use crate::adjustments::lens_correction::{LENS_NO_ZOOM_OUT_KEY, keep_lens_scale};
+use crate::camera_defaults::{first_edit_adjustments_for_path, is_raf};
 use crate::catalog::index::rows::Stamp;
 use crate::metadata::sidecar::{ImageMetadata, SIDECAR_VERSION};
 use crate::render::adjustment_utils::{factory_adjustments, is_unedited, mark_baseline_exposure};
@@ -277,12 +278,26 @@ fn adjustment_diff(before: &Value, after: &Value) -> Changes {
     changes
 }
 
+fn resolve_for_diff<'a>(source: &Path, value: &'a Value, other: &Value) -> Cow<'a, Value> {
+    if value.is_null() && !other.is_null() && is_raf(source) {
+        let mut defaults = first_edit_adjustments_for_path(source);
+        if defaults["crop"].is_object() && other["crop"]["unit"] == "px" {
+            defaults["crop"]["unit"] = Value::from("px");
+        }
+        Cow::Owned(defaults)
+    } else {
+        develop_defaults::resolve(value, source)
+    }
+}
+
 fn diff(source: &Path, before: &Value, after: &Value) -> Changes {
     let mut changes = adjustment_diff(
-        &develop_defaults::resolve(before, source),
-        &develop_defaults::resolve(after, source),
+        &resolve_for_diff(source, before, after),
+        &resolve_for_diff(source, after, before),
     );
-    if !changes.is_empty() && is_unedited(before) != is_unedited(after) {
+    if !changes.is_empty()
+        && (before.is_null() != after.is_null() || is_unedited(before) != is_unedited(after))
+    {
         changes.insert(WHOLE_KEY.to_string(), (before.clone(), after.clone()));
     }
     changes

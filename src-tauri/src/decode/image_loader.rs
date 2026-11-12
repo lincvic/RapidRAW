@@ -1,6 +1,7 @@
 use crate::adjustments::capture_sharpening::Capture;
 use crate::app::settings::{AppSettings, load_settings};
 use crate::app::state::{AppState, LoadedImage};
+use crate::camera_defaults::ImageSourceKind;
 use crate::decode::as_shot;
 use crate::decode::avif::ContainerColor;
 use crate::decode::baseline_exposure::is_nikon_adobe_rgb;
@@ -38,7 +39,7 @@ use rawler::Orientation;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::panic;
@@ -61,6 +62,12 @@ pub struct LoadImageResult {
     pub as_shot_white_balance: WhiteBalance,
     pub has_camera_match: bool,
     pub is_embedded_preview: bool,
+    pub source_kind: ImageSourceKind,
+}
+
+pub struct LoadedBaseImage {
+    pub image: DynamicImage,
+    pub source_kind: ImageSourceKind,
 }
 
 pub fn load_and_prepare(
@@ -70,10 +77,18 @@ pub fn load_and_prepare(
     use_fast_raw_dev: bool,
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
-) -> Result<(DynamicImage, f32)> {
-    let base_image = if is_video_file(path) {
-        crate::video::poster_frame(Path::new(path), adjustments["video"]["thumbnail"].as_f64())
-            .map_err(|e| anyhow!(e))?
+) -> Result<(DynamicImage, f32, ImageSourceKind)> {
+    let LoadedBaseImage {
+        image: base_image,
+        source_kind,
+    } = if is_video_file(path) {
+        let image =
+            crate::video::poster_frame(Path::new(path), adjustments["video"]["thumbnail"].as_f64())
+                .map_err(|e| anyhow!(e))?;
+        LoadedBaseImage {
+            image,
+            source_kind: ImageSourceKind::NonRaw,
+        }
     } else {
         let match_camera = adjustments[CAMERA_MATCH_KEY] == true;
         load_base_image(
@@ -86,7 +101,7 @@ pub fn load_and_prepare(
         )?
     };
     let (base_w, base_h) = base_image.dimensions();
-    let decode_scale = if use_fast_raw_dev && is_raw_file(path) {
+    let decode_scale = if use_fast_raw_dev && source_kind == ImageSourceKind::DevelopedRaw {
         crate::decode::raw_processing::get_fast_demosaic_scale_factor(bytes, base_w, base_h)
     } else {
         1.0
@@ -98,7 +113,11 @@ pub fn load_and_prepare(
     let scale = prepared.as_ref().map_or(1.0, |img| {
         crate::ai::upscale::scale_between(&base_image, img)
     });
-    Ok((prepared.unwrap_or(base_image), scale * decode_scale))
+    Ok((
+        prepared.unwrap_or(base_image),
+        scale * decode_scale,
+        source_kind,
+    ))
 }
 
 pub fn prepare_base_image<'a>(
@@ -152,6 +171,17 @@ pub fn load_base_image_from_bytes(
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
 ) -> Result<DynamicImage> {
+    load_base_image_with_source_from_bytes(bytes, path, use_fast_raw_dev, settings, cancel_token)
+        .map(|loaded| loaded.image)
+}
+
+pub fn load_base_image_with_source_from_bytes(
+    bytes: &[u8],
+    path: &str,
+    use_fast_raw_dev: bool,
+    settings: &AppSettings,
+    cancel_token: Option<(Arc<AtomicUsize>, usize)>,
+) -> Result<LoadedBaseImage> {
     load_base_image(bytes, path, use_fast_raw_dev, true, settings, cancel_token)
 }
 
@@ -162,8 +192,8 @@ fn load_base_image(
     match_camera: bool,
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
-) -> Result<DynamicImage> {
-    let (image, capture) = decode_base_image(
+) -> Result<LoadedBaseImage> {
+    let (loaded, capture) = decode_base_image(
         bytes,
         path_for_ext_check,
         use_fast_raw_dev,
@@ -174,12 +204,12 @@ fn load_base_image(
     if !use_fast_raw_dev {
         crate::adjustments::capture_sharpening::remember(
             path_for_ext_check,
-            image.dimensions(),
+            loaded.image.dimensions(),
             capture,
             settings,
         );
     }
-    Ok(image)
+    Ok(loaded)
 }
 
 fn decode_base_image(
@@ -189,7 +219,7 @@ fn decode_base_image(
     match_camera: bool,
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
-) -> Result<(DynamicImage, Option<Capture>)> {
+) -> Result<(LoadedBaseImage, Option<Capture>)> {
     let highlight_compression = settings.raw_highlight_compression.unwrap_or(2.5);
     let color_nr_amount = settings
         .raw_preprocessing_color_nr
@@ -200,7 +230,15 @@ fn decode_base_image(
 
     if is_video_file(path_for_ext_check) {
         return crate::video::poster_frame(Path::new(path_for_ext_check), None)
-            .map(|image| (image, None))
+            .map(|image| {
+                (
+                    LoadedBaseImage {
+                        image,
+                        source_kind: ImageSourceKind::NonRaw,
+                    },
+                    None,
+                )
+            })
             .map_err(|e| anyhow!(e));
     }
 
@@ -209,12 +247,6 @@ fn decode_base_image(
         path_for_ext_check,
         bytes,
     );
-
-    let record_embedded_preview = |used: bool| {
-        if !use_fast_raw_dev {
-            set_embedded_preview(path_for_ext_check, used);
-        }
-    };
 
     if is_raw_file(path_for_ext_check)
         && !use_fast_raw_dev
@@ -228,12 +260,17 @@ fn decode_base_image(
 
         match crate::decode::apple_raw::develop_raw9(bytes, path_for_ext_check) {
             Ok(image) => {
-                record_embedded_preview(false);
                 if match_camera && !as_shot::has_camera_match(path_for_ext_check) {
                     let camera_match = crate::decode::raw_processing::read_camera_match(bytes);
                     as_shot::record_camera_match(path_for_ext_check, bytes, camera_match);
                 }
-                return Ok((image, None));
+                return Ok((
+                    LoadedBaseImage {
+                        image,
+                        source_kind: ImageSourceKind::DevelopedRaw,
+                    },
+                    None,
+                ));
             }
             Err(e) => log::warn!(
                 "Apple RAW 9 unavailable for '{}', falling back to rawler: {}",
@@ -245,50 +282,30 @@ fn decode_base_image(
 
     if is_raw_file(path_for_ext_check) {
         let is_matched = as_shot::has_camera_match(path_for_ext_check);
-        let embedded_preview = || {
-            let preview = embedded_preview_instead(bytes, path_for_ext_check)?;
-            record_embedded_preview(true);
-            as_shot::record_camera_match(path_for_ext_check, bytes, None);
-            Some((preview, None))
-        };
-        match panic::catch_unwind(move || {
-            crate::decode::raw_processing::develop_raw_image(
-                bytes,
-                use_fast_raw_dev,
-                highlight_compression,
-                color_nr_amount,
-                remove_hot_pixels,
-                match_camera && !is_matched,
-                cancel_token,
-            )
-        }) {
-            Ok(Ok(developed)) => {
-                record_embedded_preview(false);
-                if !is_matched {
-                    as_shot::record_camera_match(path_for_ext_check, bytes, developed.camera_match);
-                }
-                Ok((developed.image, Some(developed.capture)))
-            }
-            Ok(Err(e)) => {
-                let classified = classify_raw_develop_error(path_for_ext_check, e);
-
-                if classified.to_string().contains("Load cancelled") {
-                    return Err(classified);
-                }
-
-                log::warn!(
-                    "Error developing RAW file '{}': {}",
-                    path_for_ext_check,
-                    classified
-                );
-                embedded_preview().ok_or(classified)
-            }
-            Err(_) => {
-                log::error!("Panic while processing RAW file: {}", path_for_ext_check);
-                embedded_preview()
-                    .ok_or_else(|| anyhow!("Failed to process RAW file: {}", path_for_ext_check))
-            }
+        let mut capture = None;
+        let mut camera_match = None;
+        let loaded = decode_raw_or_preview_with(
+            path_for_ext_check,
+            || {
+                let developed = crate::decode::raw_processing::develop_raw_image(
+                    bytes,
+                    use_fast_raw_dev,
+                    highlight_compression,
+                    color_nr_amount,
+                    remove_hot_pixels,
+                    match_camera && !is_matched,
+                    cancel_token,
+                )?;
+                capture = Some(developed.capture);
+                camera_match = developed.camera_match;
+                Ok(developed.image)
+            },
+            || safe_embedded_preview_fallback(bytes, path_for_ext_check, u32::MAX),
+        )?;
+        if !is_matched || loaded.source_kind == ImageSourceKind::EmbeddedPreview {
+            as_shot::record_camera_match(path_for_ext_check, bytes, camera_match);
         }
+        Ok((loaded, capture))
     } else {
         let (image, linear_peak) = load_image_with_orientation(bytes, cancel_token)?;
         if let Some(peak) = linear_peak {
@@ -299,8 +316,52 @@ fn decode_base_image(
         } else {
             image
         };
-        Ok((image, None))
+        Ok((
+            LoadedBaseImage {
+                image,
+                source_kind: ImageSourceKind::NonRaw,
+            },
+            None,
+        ))
     }
+}
+
+fn decode_raw_or_preview_with(
+    path: &str,
+    develop: impl FnOnce() -> Result<DynamicImage>,
+    embedded_preview: impl FnOnce() -> Option<DynamicImage>,
+) -> Result<LoadedBaseImage> {
+    let error = match panic::catch_unwind(panic::AssertUnwindSafe(develop)) {
+        Ok(Ok(image)) => {
+            return Ok(LoadedBaseImage {
+                image,
+                source_kind: ImageSourceKind::DevelopedRaw,
+            });
+        }
+        Ok(Err(e)) => {
+            let classified = classify_raw_develop_error(path, e);
+            if classified.to_string().contains("Load cancelled") {
+                return Err(classified);
+            }
+            log::warn!("Error developing RAW file '{}': {}", path, classified);
+            classified
+        }
+        Err(_) => {
+            log::error!("Panic while processing RAW file: {}", path);
+            anyhow!("Failed to process RAW file: {}", path)
+        }
+    };
+    let preview = embedded_preview().ok_or(error)?;
+    log::warn!(
+        "Using embedded preview fallback for '{}' ({}x{})",
+        path,
+        preview.width(),
+        preview.height()
+    );
+    Ok(LoadedBaseImage {
+        image: linearize_embedded_preview(preview),
+        source_kind: ImageSourceKind::EmbeddedPreview,
+    })
 }
 
 fn classify_raw_develop_error(path: &str, err: anyhow::Error) -> anyhow::Error {
@@ -517,40 +578,6 @@ fn safe_embedded_preview_fallback(bytes: &[u8], path: &str, min_size: u32) -> Op
             None
         }
     }
-}
-
-fn embedded_preview_paths() -> &'static Mutex<HashSet<String>> {
-    static PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    PATHS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn set_embedded_preview(path: &str, used: bool) {
-    let mut paths = embedded_preview_paths()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if used {
-        paths.insert(path.to_string());
-    } else {
-        paths.remove(path);
-    }
-}
-
-pub fn is_embedded_preview(path: &str) -> bool {
-    embedded_preview_paths()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(path)
-}
-
-fn embedded_preview_instead(bytes: &[u8], path: &str) -> Option<DynamicImage> {
-    let preview = safe_embedded_preview_fallback(bytes, path, u32::MAX)?;
-    log::warn!(
-        "Using embedded preview fallback for '{}' ({}x{})",
-        path,
-        preview.width(),
-        preview.height()
-    );
-    Some(linearize_embedded_preview(preview))
 }
 
 fn linearize_embedded_preview(preview: DynamicImage) -> DynamicImage {
@@ -1233,7 +1260,7 @@ pub fn decode_pristine(
     path_str: &str,
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
-) -> Result<(DynamicImage, HashMap<String, String>), String> {
+) -> Result<(DynamicImage, HashMap<String, String>, ImageSourceKind), String> {
     if crate::library::file_ops::is_cloud_placeholder(source_path) {
         return Err(format!(
             "'{}' is stored in iCloud and hasn't been downloaded yet. Download it in Finder, then try again.",
@@ -1241,18 +1268,29 @@ pub fn decode_pristine(
         ));
     }
     if is_video_file(source_path) {
-        return crate::video::decode_pristine(source_path);
+        return crate::video::decode_pristine(source_path)
+            .map(|(image, exif)| (image, exif, ImageSourceKind::NonRaw));
     }
-    let decode = |bytes: &[u8]| -> Result<(DynamicImage, HashMap<String, String>), String> {
-        if is_cancelled(&cancel_token) {
-            return Err("Load cancelled".to_string());
-        }
-        let image =
-            load_base_image_from_bytes(bytes, path_str, false, settings, cancel_token.clone())
-                .map_err(|e| e.to_string())?;
-        crate::decode::as_shot::as_shot_from_bytes(path_str, bytes);
-        Ok((image, sidecar::read_exif_data(path_str, bytes)))
-    };
+    let decode =
+        |bytes: &[u8]| -> Result<(DynamicImage, HashMap<String, String>, ImageSourceKind), String> {
+            if is_cancelled(&cancel_token) {
+                return Err("Load cancelled".to_string());
+            }
+            let loaded = load_base_image_with_source_from_bytes(
+                bytes,
+                path_str,
+                false,
+                settings,
+                cancel_token.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            crate::decode::as_shot::as_shot_from_bytes(path_str, bytes);
+            Ok((
+                loaded.image,
+                sidecar::read_exif_data(path_str, bytes),
+                loaded.source_kind,
+            ))
+        };
     match read_file_mapped(source_path) {
         Ok(mmap) => decode(&mmap),
         Err(e) => {
@@ -1268,13 +1306,16 @@ pub fn decode_pristine(
     }
 }
 
+pub type CachedPristine = (Arc<DynamicImage>, HashMap<String, String>, ImageSourceKind);
+
 pub fn cache_pristine(
     state: &AppState,
     path_str: String,
     fingerprint: Option<DecodeFingerprint>,
     image: DynamicImage,
     exif: HashMap<String, String>,
-) -> (Arc<DynamicImage>, HashMap<String, String>) {
+    source_kind: ImageSourceKind,
+) -> CachedPristine {
     let image = Arc::new(image);
     if let Some(fp) = fingerprint {
         state.decoded_image_cache.lock().unwrap().insert(
@@ -1282,9 +1323,10 @@ pub fn cache_pristine(
             fp,
             Arc::clone(&image),
             exif.clone(),
+            source_kind,
         );
     }
-    (image, exif)
+    (image, exif, source_kind)
 }
 
 pub fn get_or_decode_pristine(
@@ -1292,7 +1334,7 @@ pub fn get_or_decode_pristine(
     source_path: &Path,
     settings: &AppSettings,
     cancel_token: Option<(Arc<AtomicUsize>, usize)>,
-) -> Result<(Arc<DynamicImage>, HashMap<String, String>), String> {
+) -> Result<CachedPristine, String> {
     let path_str = source_path.to_string_lossy().to_string();
     let fingerprint = DecodeFingerprint::for_file(source_path, settings);
     let cached = || {
@@ -1318,8 +1360,16 @@ pub fn get_or_decode_pristine(
             return Ok(hit);
         }
 
-        let (image, exif) = decode_pristine(source_path, &path_str, settings, cancel_token)?;
-        return Ok(cache_pristine(state, path_str, fingerprint, image, exif));
+        let (image, exif, source_kind) =
+            decode_pristine(source_path, &path_str, settings, cancel_token)?;
+        return Ok(cache_pristine(
+            state,
+            path_str,
+            fingerprint,
+            image,
+            exif,
+            source_kind,
+        ));
     }
 }
 
@@ -1386,7 +1436,7 @@ pub async fn load_image(
         .unwrap()
         .promote(&source_path_str);
 
-    let (pristine_arc, exif_data) = {
+    let (pristine_arc, exif_data, source_kind) = {
         let app_handle = app_handle.clone();
         let source_path = source_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -1424,6 +1474,7 @@ pub async fn load_image(
         image: pristine_arc,
         is_raw,
         as_shot,
+        source_kind,
         has_gain_map: !is_raw && file_has_gain_map(&source_path),
         source_time: None,
         footage: false,
@@ -1440,6 +1491,56 @@ pub async fn load_image(
         is_raw,
         as_shot_white_balance: as_shot.white_balance,
         has_camera_match: as_shot.camera_match.is_some(),
-        is_embedded_preview: is_embedded_preview(&source_path_str),
+        is_embedded_preview: source_kind == ImageSourceKind::EmbeddedPreview,
+        source_kind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview() -> Option<DynamicImage> {
+        Some(DynamicImage::new_rgb8(4, 3))
+    }
+
+    #[test]
+    fn successful_development_reports_developed_raw() {
+        let loaded = decode_raw_or_preview_with(
+            "DSCF0001.RAF",
+            || Ok(DynamicImage::new_rgb32f(6, 4)),
+            || panic!("a successful development must not read the preview"),
+        )
+        .unwrap();
+        assert_eq!(loaded.source_kind, ImageSourceKind::DevelopedRaw);
+        assert_eq!(loaded.image.dimensions(), (6, 4));
+    }
+
+    #[test]
+    fn failed_or_panicking_development_reports_embedded_preview() {
+        let failed =
+            decode_raw_or_preview_with("DSCF0001.RAF", || Err(anyhow!("bad data")), preview)
+                .unwrap();
+        assert_eq!(failed.source_kind, ImageSourceKind::EmbeddedPreview);
+        assert_eq!(failed.image.dimensions(), (4, 3));
+
+        let panicked = decode_raw_or_preview_with(
+            "DSCF0001.RAF",
+            || panic!("synthetic decoder panic"),
+            preview,
+        )
+        .unwrap();
+        assert_eq!(panicked.source_kind, ImageSourceKind::EmbeddedPreview);
+    }
+
+    #[test]
+    fn cancellation_and_missing_previews_are_errors() {
+        let cancelled =
+            decode_raw_or_preview_with("DSCF0001.RAF", || Err(anyhow!("Load cancelled")), preview);
+        assert!(cancelled.is_err());
+
+        let no_preview =
+            decode_raw_or_preview_with("DSCF0001.RAF", || Err(anyhow!("bad data")), || None);
+        assert!(no_preview.is_err());
+    }
 }

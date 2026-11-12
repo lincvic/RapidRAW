@@ -468,7 +468,7 @@ fn load_still(
 ) -> Result<Cached, String> {
     let source = parse_virtual_path(path).0;
     let state = app.state::<AppState>();
-    let (image, _) =
+    let (image, _, _) =
         crate::decode::image_loader::get_or_decode_pristine(&state, &source, settings, None)?;
     if let Some(rgba) = transparent_still(&image, &source, size) {
         return Ok(Cached {
@@ -494,7 +494,7 @@ fn image_size(
 ) -> Result<(u32, u32), String> {
     let state = app.state::<AppState>();
     crate::decode::image_loader::get_or_decode_pristine(&state, source, settings, None)
-        .map(|(image, _)| image.dimensions())
+        .map(|(image, _, _)| image.dimensions())
 }
 
 fn unreadable(path: &str) -> String {

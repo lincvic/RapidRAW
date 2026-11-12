@@ -33,6 +33,8 @@ mod masks;
 mod merge;
 mod metadata;
 mod platform;
+#[cfg(test)]
+mod raf_fixture_tests;
 mod raf_framing;
 mod render;
 mod retouch;

@@ -69,7 +69,7 @@ pub async fn video_probe(path: String, app_handle: AppHandle) -> Result<MediaInf
             return Ok(MediaInfo::still(width, height, is_raw_file(&source)));
         }
         let state = app_handle.state::<AppState>();
-        let (image, _) = get_or_decode_pristine(&state, &source, &settings, None)?;
+        let (image, _, _) = get_or_decode_pristine(&state, &source, &settings, None)?;
         let (width, height) = image.dimensions();
         Ok(MediaInfo::still(width, height, is_raw_file(&source)))
     })

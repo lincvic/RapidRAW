@@ -1042,7 +1042,7 @@ fn compute(app: &AppHandle, block: &Block, job: &JobContext) -> Result<(), Strin
 fn build_scene(app: &AppHandle, block: &Block, job: &JobContext) -> Result<(), String> {
     let state = app.state::<AppState>();
     let settings = load_settings(app.clone()).unwrap_or_default();
-    let (base, _) = get_or_decode_pristine(&state, &block.source, &settings, None)?;
+    let (base, _, _) = get_or_decode_pristine(&state, &block.source, &settings, None)?;
     let image = viewpoint::scene_source(
         &crate::render::gpu::context::shared_gpu_context()?,
         &base,

@@ -472,27 +472,50 @@ pub async fn generate_uncropped_preview(
     .map_err(|e| format!("Task execution failed: {}", e))?
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratePreviewRequest {
+    path: String,
+    #[serde(default)]
+    js_adjustments: Option<Value>,
+}
+
 #[tauri::command]
 pub async fn generate_preview_for_path(
-    path: String,
-    js_adjustments: Value,
+    request: GeneratePreviewRequest,
     app_handle: tauri::AppHandle,
 ) -> Result<Response, String> {
+    let (source_path, sidecar_path) = parse_virtual_path(&request.path);
+    crate::integrations::immich::ensure_local(&app_handle, &source_path).await?;
     tokio::task::spawn_blocking(move || {
+        let GeneratePreviewRequest {
+            path,
+            js_adjustments,
+        } = request;
         let state = app_handle.state::<AppState>();
         let context = get_or_init_gpu_context(&state, &app_handle)?;
-        let (source_path, _) = parse_virtual_path(&path);
         let source_path_str = source_path.to_string_lossy().to_string();
         let is_raw = is_raw_file(&source_path_str);
         let settings = load_settings(app_handle.clone()).unwrap_or_default();
 
-        let (pristine, _exif) = crate::decode::image_loader::get_or_decode_pristine(
+        let (pristine, _exif, source_kind) = crate::decode::image_loader::get_or_decode_pristine(
             &state,
             &source_path,
             &settings,
             None,
         )?;
-        let mut js_adjustments = js_adjustments;
+        let mut js_adjustments = js_adjustments.unwrap_or_else(|| {
+            let persisted =
+                crate::metadata::xmp::load_shown(&source_path, &sidecar_path, false).adjustments;
+            let mut resolved = crate::camera_defaults::persisted_render_adjustments(
+                &source_path,
+                &persisted,
+                source_kind,
+                Some(pristine.dimensions()),
+            );
+            crate::library::sidecars::resolve_for_editor(&mut resolved, &source_path);
+            resolved
+        });
         crate::masks::anchor::resolve_anchors(
             &mut js_adjustments,
             None,
@@ -582,4 +605,31 @@ pub async fn generate_preview_for_path(
     })
     .await
     .map_err(|e| format!("Task execution failed: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_requests_distinguish_explicit_and_persisted_adjustments() {
+        let explicit: GeneratePreviewRequest = serde_json::from_value(serde_json::json!({
+            "path": "a.RAF",
+            "jsAdjustments": { "exposure": 1.0 },
+        }))
+        .unwrap();
+        assert_eq!(explicit.path, "a.RAF");
+        assert_eq!(
+            explicit.js_adjustments,
+            Some(serde_json::json!({ "exposure": 1.0 }))
+        );
+
+        for persisted in [
+            serde_json::json!({ "path": "a.RAF" }),
+            serde_json::json!({ "path": "a.RAF", "jsAdjustments": null }),
+        ] {
+            let request: GeneratePreviewRequest = serde_json::from_value(persisted).unwrap();
+            assert_eq!(request.js_adjustments, None);
+        }
+    }
 }

@@ -331,8 +331,12 @@ pub fn is_image_edited(
     }
 
     let develop_defaults = crate::adjustments::develop_defaults::overlay(source_path);
-    if !develop_defaults.is_empty() && is_default_adjustments(adj, source_path) {
-        return false;
+    let is_raf = is_raw && crate::camera_defaults::is_raf(source_path);
+    if (is_raf || !develop_defaults.is_empty()) && is_default_adjustments(adj, source_path) {
+        return is_raf
+            && crate::camera_defaults::camera_defaults_for_path(source_path)
+                .crop
+                .is_some();
     }
 
     if let Some(patches) = adj.get("aiPatches").and_then(|v| v.as_array())
@@ -506,10 +510,16 @@ fn quarantine_sidecar(sidecar_path: &Path, error: &serde_json::Error) {
 }
 
 fn read_sidecar(sidecar_path: &Path) -> std::io::Result<(ImageMetadata, bool)> {
+    read_sidecar_with_snapshot(sidecar_path).map(|(meta, healed, _)| (meta, healed))
+}
+
+fn read_sidecar_with_snapshot(
+    sidecar_path: &Path,
+) -> std::io::Result<(ImageMetadata, bool, Option<Vec<u8>>)> {
     let content = match fs::read_to_string(sidecar_path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((ImageMetadata::default(), false));
+            return Ok((ImageMetadata::default(), false, None));
         }
         Err(e) => return Err(e),
     };
@@ -517,11 +527,11 @@ fn read_sidecar(sidecar_path: &Path) -> std::io::Result<(ImageMetadata, bool)> {
     match serde_json::from_str::<ImageMetadata>(&content) {
         Ok(mut meta) => {
             let healed = heal_bloated_exif(&mut meta) | remove_legacy_rating(&mut meta);
-            Ok((meta, healed))
+            Ok((meta, healed, Some(content.into_bytes())))
         }
         Err(e) => {
             quarantine_sidecar(sidecar_path, &e);
-            Ok((ImageMetadata::default(), false))
+            Ok((ImageMetadata::default(), false, Some(content.into_bytes())))
         }
     }
 }
@@ -621,6 +631,16 @@ pub fn update_sidecar_recorded(
     record: Option<&history::Record>,
     update: impl FnOnce(&mut ImageMetadata),
 ) -> std::io::Result<ImageMetadata> {
+    update_sidecar_with_snapshot(sidecar_path, source_path, record, update)
+        .map(|(metadata, _)| metadata)
+}
+
+pub fn update_sidecar_with_snapshot(
+    sidecar_path: &Path,
+    source_path: &Path,
+    record: Option<&history::Record>,
+    update: impl FnOnce(&mut ImageMetadata),
+) -> std::io::Result<(ImageMetadata, Option<Vec<u8>>)> {
     if crate::decode::formats::is_video_project_file(source_path) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -631,9 +651,10 @@ pub fn update_sidecar_recorded(
         .then(|| crate::metadata::xmp::recorded_meta(source_path, sidecar_path))
         .flatten();
     let _guard = lock_sidecar(sidecar_path);
-    let existed = sidecar_path.exists();
-    let (mut metadata, _) = read_sidecar(sidecar_path)?;
-    if !existed && let Some(recorded) = &recorded {
+    let (mut metadata, _, snapshot) = read_sidecar_with_snapshot(sidecar_path)?;
+    if snapshot.is_none()
+        && let Some(recorded) = &recorded
+    {
         crate::metadata::xmp::seed(&mut metadata, recorded);
     }
     let previous_adjustments = metadata.adjustments.clone();
@@ -649,7 +670,7 @@ pub fn update_sidecar_recorded(
     }
     if metadata.adjustments != previous_adjustments
         && !metadata.adjustments.is_null()
-        && is_default_adjustments(&metadata.adjustments, source_path)
+        && can_omit_adjustments(&metadata.adjustments, source_path)
     {
         metadata.adjustments = Value::Null;
     }
@@ -670,7 +691,37 @@ pub fn update_sidecar_recorded(
         );
     }
     notify_written(source_path, sidecar_path, &metadata);
-    Ok(metadata)
+    Ok((metadata, snapshot))
+}
+
+pub fn restore_sidecar(
+    sidecar_path: &Path,
+    source_path: &Path,
+    snapshot: Option<&[u8]>,
+) -> std::io::Result<()> {
+    let _guard = lock_sidecar(sidecar_path);
+    let metadata = match snapshot {
+        Some(bytes) => {
+            file_ops::write_file_atomic(sidecar_path, bytes)?;
+            serde_json::from_slice(bytes).unwrap_or_default()
+        }
+        None => {
+            if let Err(error) = fs::remove_file(sidecar_path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+            ImageMetadata::default()
+        }
+    };
+    notify_written(source_path, sidecar_path, &metadata);
+    Ok(())
+}
+
+fn can_omit_adjustments(adjustments: &Value, source_path: &Path) -> bool {
+    adjustments.is_null()
+        || (!crate::camera_defaults::is_raf(source_path)
+            && is_default_adjustments(adjustments, source_path))
 }
 
 pub fn notify_written(source_path: &Path, sidecar_path: &Path, metadata: &ImageMetadata) {
@@ -709,7 +760,7 @@ fn is_default_sidecar(sidecar_path: &Path, source_path: &Path, metadata: &ImageM
     if !metadata.meta.is_default()
         || !metadata.snapshots.is_empty()
         || !metadata.extra.is_empty()
-        || !is_default_adjustments(&metadata.adjustments, source_path)
+        || !can_omit_adjustments(&metadata.adjustments, source_path)
     {
         return false;
     }
@@ -799,5 +850,55 @@ pub fn persist_exif_if_missing(source_path: &Path, source_path_str: &str, file_b
         metadata.exif.get_or_insert_with(|| exif_map.clone());
     }) {
         save_exif_to_rrcache(source_path, exif_map);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rated(rating: u8) -> impl FnOnce(&mut ImageMetadata) {
+        move |metadata| {
+            metadata.meta.rating = rating;
+            metadata.adjustments = json!({ "exposure": 1.0 });
+        }
+    }
+
+    #[test]
+    fn snapshot_restores_the_exact_previous_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        let sidecar = get_primary_sidecar_path(&source);
+        update_sidecar(&sidecar, &source, rated(3)).unwrap();
+        let before = fs::read(&sidecar).unwrap();
+
+        let (metadata, snapshot) =
+            update_sidecar_with_snapshot(&sidecar, &source, None, |metadata| {
+                metadata.adjustments = serde_json::Value::Null;
+            })
+            .unwrap();
+        assert!(metadata.adjustments.is_null());
+        assert_eq!(snapshot.as_deref(), Some(before.as_slice()));
+        assert_ne!(fs::read(&sidecar).unwrap(), before);
+
+        restore_sidecar(&sidecar, &source, snapshot.as_deref()).unwrap();
+        assert_eq!(fs::read(&sidecar).unwrap(), before);
+    }
+
+    #[test]
+    fn snapshot_of_a_missing_sidecar_restores_by_removing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        let sidecar = get_primary_sidecar_path(&source);
+
+        let (_, snapshot) =
+            update_sidecar_with_snapshot(&sidecar, &source, None, rated(2)).unwrap();
+        assert_eq!(snapshot, None);
+        assert!(sidecar.exists());
+
+        restore_sidecar(&sidecar, &source, None).unwrap();
+        assert!(!sidecar.exists());
+        restore_sidecar(&sidecar, &source, None).unwrap();
     }
 }

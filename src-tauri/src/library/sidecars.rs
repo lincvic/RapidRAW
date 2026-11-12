@@ -3,24 +3,26 @@ use crate::adjustments::auto_adjust::{
 };
 use crate::app::settings::{AppSettings, load_settings};
 use crate::app::state::AppState;
+use crate::camera_defaults::ImageSourceKind;
 use crate::decode::as_shot::as_shot;
 use crate::decode::formats::is_raw_file;
 use crate::decode::image_loader;
 use crate::library::albums::add_paths;
 use crate::library::file_ops::{read_file_mapped, write_file_atomic};
 use crate::library::thumbnails::{
-    add_to_thumbnail_queue, emit_thumbnail_cache_setup_error, emit_thumbnail_generated,
-    generate_single_thumbnail_and_cache, increment_thumbnail_progress, regenerate_thumbnails,
-    resolve_thumbnail_cache_dir,
+    PreloadedImage, add_to_thumbnail_queue, emit_thumbnail_cache_setup_error,
+    emit_thumbnail_generated, generate_single_thumbnail_and_cache, increment_thumbnail_progress,
+    regenerate_thumbnails, resolve_thumbnail_cache_dir,
 };
 use crate::metadata::history::{Kind, Record};
 use crate::metadata::sidecar::{ImageFlag, ImageMetadata, update_sidecar_recorded};
-use crate::render::adjustment_utils::{CAMERA_MATCH_KEY, base_look, default_adjustments};
+use crate::render::adjustment_utils::{CAMERA_MATCH_KEY, base_look};
 use crate::render::gpu::context::get_or_init_gpu_context;
 use crate::render::options::resolve_render_options;
 use anyhow::Result;
 use image::DynamicImage;
 use rayon::prelude::*;
+use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::{fs, thread};
@@ -124,7 +126,7 @@ pub fn save_metadata_and_update_thumbnail(
     let loaded_image_lock = state.original_image.lock().unwrap();
     let preloaded_image_option = if let Some(loaded_image) = loaded_image_lock.as_ref() {
         if loaded_image.path == path && !crate::decode::formats::is_video_file(&source_path) {
-            Some(loaded_image.image.clone())
+            Some((loaded_image.image.clone(), loaded_image.source_kind))
         } else {
             None
         }
@@ -161,7 +163,9 @@ pub fn save_metadata_and_update_thumbnail(
             &path_clone,
             &thumb_cache_dir,
             gpu_context.as_ref(),
-            preloaded_image_option.as_deref(),
+            preloaded_image_option
+                .as_ref()
+                .map(|(image, source_kind)| PreloadedImage::full_resolution(image, *source_kind)),
             true,
             &app_handle_clone,
             &settings,
@@ -215,7 +219,8 @@ pub async fn apply_adjustments_to_paths(
                 crate::metadata::sidecar::fill_missing_exif(metadata, source_path);
 
                 if metadata.adjustments.is_null() {
-                    metadata.adjustments = default_adjustments(source_path);
+                    metadata.adjustments =
+                        crate::camera_defaults::first_edit_adjustments_for_path(source_path);
                 }
 
                 let mut pasted = adjustments.clone();
@@ -262,29 +267,145 @@ pub async fn apply_adjustments_to_paths(
     .map_err(|e| e.to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetAdjustmentsErrorKind {
+    Write,
+    Join,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ResetAdjustmentsError {
+    kind: ResetAdjustmentsErrorKind,
+    path: String,
+    message: String,
+    rollback_succeeded: bool,
+}
+
+struct ResetSidecar {
+    path: String,
+    source_path: PathBuf,
+    sidecar_path: PathBuf,
+    snapshot: Option<Vec<u8>>,
+    previous: Value,
+    current: Value,
+    had_ai_work: bool,
+}
+
 #[tauri::command]
 pub async fn reset_adjustments_for_paths(
     paths: Vec<String>,
     to_neutral: Option<bool>,
     app_handle: AppHandle,
-) -> Result<(), String> {
+) -> Result<(), ResetAdjustmentsError> {
+    let reset_paths = paths.clone();
+    let reset_app_handle = app_handle.clone();
     let reset_to = if to_neutral.unwrap_or(false) {
         crate::render::adjustment_utils::neutral_adjustments()
     } else {
         Value::Null
     };
     tauri::async_runtime::spawn_blocking(move || {
-        update_sidecars_and_thumbnails(
-            paths,
-            app_handle,
-            Record::new(Kind::Reset),
-            move |_, _, metadata| {
-                metadata.adjustments = reset_to.clone();
-            },
-        );
+        reset_sidecars(&reset_paths, &reset_app_handle, &reset_to)
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|error| ResetAdjustmentsError {
+        kind: ResetAdjustmentsErrorKind::Join,
+        path: String::new(),
+        message: format!("Reset adjustments task failed: {error}"),
+        rollback_succeeded: false,
+    })??;
+
+    let state = app_handle.state::<AppState>();
+    add_to_thumbnail_queue(&state, paths.len(), &app_handle);
+    let settings = load_settings(app_handle.clone()).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        regenerate_thumbnails(paths.into_iter(), &app_handle, &settings, false);
+    });
+    Ok(())
+}
+
+fn reset_sidecars(
+    paths: &[String],
+    app_handle: &AppHandle,
+    reset_to: &Value,
+) -> Result<(), ResetAdjustmentsError> {
+    let results: Vec<Result<ResetSidecar, ResetAdjustmentsError>> = paths
+        .par_iter()
+        .map(|path| {
+            let (source_path, sidecar_path) = parse_virtual_path(path);
+            let mut had_ai_work = false;
+            let mut previous = Value::Null;
+            crate::metadata::sidecar::update_sidecar_with_snapshot(
+                &sidecar_path,
+                &source_path,
+                None,
+                |metadata| {
+                    had_ai_work =
+                        crate::ai::jobs::needs_generation(&metadata.adjustments, &source_path);
+                    previous = std::mem::replace(&mut metadata.adjustments, reset_to.clone());
+                },
+            )
+            .map(|(metadata, snapshot)| ResetSidecar {
+                current: metadata.adjustments,
+                path: path.clone(),
+                source_path: source_path.clone(),
+                sidecar_path: sidecar_path.clone(),
+                snapshot,
+                previous,
+                had_ai_work,
+            })
+            .map_err(|error| ResetAdjustmentsError {
+                kind: ResetAdjustmentsErrorKind::Write,
+                path: sidecar_path.to_string_lossy().into_owned(),
+                message: format!("Failed to reset adjustments for '{path}': {error}"),
+                rollback_succeeded: false,
+            })
+        })
+        .collect();
+
+    let (reset, failures): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+    let reset: Vec<ResetSidecar> = reset.into_iter().filter_map(Result::ok).collect();
+    if let Some(Err(mut error)) = failures.into_iter().next() {
+        error.rollback_succeeded = rollback_reset_sidecars(&reset);
+        return Err(error);
+    }
+
+    let record = Record::new(Kind::Reset);
+    for sidecar in &reset {
+        crate::metadata::history::record(
+            &sidecar.source_path,
+            &sidecar.sidecar_path,
+            &sidecar.previous,
+            &sidecar.current,
+            &record,
+        );
+    }
+    let resolved_ai: Vec<String> = reset
+        .iter()
+        .filter(|sidecar| sidecar.had_ai_work)
+        .map(|sidecar| sidecar.path.clone())
+        .collect();
+    crate::ai::jobs::resolve(app_handle, &resolved_ai);
+    Ok(())
+}
+
+fn rollback_reset_sidecars(reset: &[ResetSidecar]) -> bool {
+    reset.iter().fold(true, |all_restored, sidecar| {
+        let restored = crate::metadata::sidecar::restore_sidecar(
+            &sidecar.sidecar_path,
+            &sidecar.source_path,
+            sidecar.snapshot.as_deref(),
+        )
+        .map_err(|error| {
+            log::error!(
+                "Failed to roll back reset sidecar '{}': {error}",
+                sidecar.sidecar_path.display()
+            )
+        })
+        .is_ok();
+        restored && all_restored
+    })
 }
 
 fn update_sidecars_and_thumbnails(
@@ -392,7 +513,8 @@ pub async fn apply_auto_lens_correction_to_paths(
                 crate::metadata::sidecar::fill_missing_exif(metadata, source_path);
 
                 if metadata.adjustments.is_null() {
-                    metadata.adjustments = default_adjustments(source_path);
+                    metadata.adjustments =
+                        crate::camera_defaults::first_edit_adjustments_for_path(source_path);
                 }
 
                 if let Some(obj) = metadata.adjustments.as_object_mut() {
@@ -442,37 +564,63 @@ async fn update_sidecars_from_images(
         let gpu_context = get_or_init_gpu_context(&state, &app_handle).ok();
 
         let process = |path: &String| {
-            let loaded_image: Option<DynamicImage> = (|| -> Result<DynamicImage, String> {
-                let (source_path, sidecar_path) = parse_virtual_path(path);
-                let source_path_str = source_path.to_string_lossy().to_string();
+            let loaded_image: Option<(image_loader::LoadedBaseImage, f32)> =
+                (|| -> Result<(image_loader::LoadedBaseImage, f32), String> {
+                    let (source_path, sidecar_path) = parse_virtual_path(path);
+                    let source_path_str = source_path.to_string_lossy().to_string();
 
-                let file_bytes = read_file_mapped(&source_path).map_err(|e| e.to_string())?;
-                let image = image_loader::load_base_image_from_bytes(
-                    &file_bytes,
-                    &source_path_str,
-                    fast_decode,
-                    &settings,
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-
-                let record = Record::new(Kind::Auto);
-                update_sidecar_recorded(&sidecar_path, &source_path, Some(&record), |metadata| {
-                    if metadata.adjustments.is_null() {
-                        metadata.adjustments = default_adjustments(&source_path);
-                    }
-                    update(
-                        &image,
+                    let file_bytes = read_file_mapped(&source_path).map_err(|e| e.to_string())?;
+                    let loaded = image_loader::load_base_image_with_source_from_bytes(
+                        &file_bytes,
                         &source_path_str,
+                        fast_decode,
                         &settings,
-                        &mut metadata.adjustments,
-                    );
-                })
-                .map_err(|e| e.to_string())?;
-                Ok(image)
-            })()
-            .map_err(|e| eprintln!("Failed to apply {} to {}: {}", operation, path, e))
-            .ok();
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let resolution_scale =
+                        if fast_decode && loaded.source_kind == ImageSourceKind::DevelopedRaw {
+                            crate::decode::raw_processing::get_fast_demosaic_scale_factor(
+                                &file_bytes,
+                                loaded.image.width(),
+                                loaded.image.height(),
+                            )
+                        } else {
+                            1.0
+                        };
+
+                    update_sidecar_recorded(
+                        &sidecar_path,
+                        &source_path,
+                        Some(&Record::new(Kind::Auto)),
+                        |metadata| {
+                            if metadata.adjustments.is_null() {
+                                metadata.adjustments =
+                                    crate::camera_defaults::first_edit_adjustments(
+                                        &source_path,
+                                        loaded.source_kind,
+                                        || {
+                                            crate::camera_defaults::camera_defaults_for_bytes(
+                                                &file_bytes,
+                                                &source_path,
+                                            )
+                                        },
+                                    );
+                            }
+                            update(
+                                &loaded.image,
+                                &source_path_str,
+                                &settings,
+                                &mut metadata.adjustments,
+                            );
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    Ok((loaded, resolution_scale))
+                })()
+                .map_err(|e| log::warn!("Failed to apply {} to {}: {}", operation, path, e))
+                .ok();
 
             let result = generate_single_thumbnail_and_cache(
                 path,
@@ -480,7 +628,12 @@ async fn update_sidecars_from_images(
                 gpu_context.as_ref(),
                 loaded_image
                     .as_ref()
-                    .filter(|_| !crate::decode::formats::is_video_file(path)),
+                    .filter(|_| !crate::decode::formats::is_video_file(path))
+                    .map(|(loaded, resolution_scale)| PreloadedImage {
+                        image: &loaded.image,
+                        source_kind: loaded.source_kind,
+                        resolution_scale: *resolution_scale,
+                    }),
                 true,
                 &app_handle,
                 &settings,
@@ -646,9 +799,13 @@ pub async fn load_metadata(
     path: String,
     reconcile: Option<bool>,
     app_handle: AppHandle,
-) -> Result<ImageMetadata, String> {
+) -> Result<crate::camera_defaults::LoadMetadataResult, String> {
     let (source_path, _) = parse_virtual_path(&path);
-    crate::integrations::immich::fetch_edits(&app_handle, &source_path).await;
+    if reconcile == Some(true) && crate::camera_defaults::is_raf(&source_path) {
+        crate::integrations::immich::ensure_local(&app_handle, &source_path).await?;
+    } else {
+        crate::integrations::immich::fetch_edits(&app_handle, &source_path).await;
+    }
 
     tauri::async_runtime::spawn_blocking(move || {
         let (source_path, sidecar_path) = parse_virtual_path(&path);
@@ -657,8 +814,13 @@ pub async fn load_metadata(
             &sidecar_path,
             reconcile.unwrap_or(false),
         );
+        let camera_defaults_eligible = metadata.adjustments.is_null();
         resolve_for_editor(&mut metadata.adjustments, &source_path);
-        metadata
+        crate::camera_defaults::metadata_result_for_path(
+            metadata,
+            &source_path,
+            camera_defaults_eligible,
+        )
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))
@@ -767,4 +929,99 @@ pub(crate) fn virtual_copy(
     }
 
     Ok(new_virtual_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn first_edits_of_files_without_camera_framing_use_upstream_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let unreadable_raf = dir.path().join("DSCF0001.RAF");
+        fs::write(&unreadable_raf, b"not a raf").unwrap();
+        let missing_raf = dir.path().join("missing.RAF");
+        for path in [
+            unreadable_raf.as_path(),
+            missing_raf.as_path(),
+            Path::new("/photos/photo.jpg"),
+        ] {
+            assert_eq!(
+                crate::camera_defaults::first_edit_adjustments_for_path(path),
+                crate::render::adjustment_utils::default_adjustments(path),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    fn reset_entry(sidecar_path: PathBuf, snapshot: Option<Vec<u8>>) -> ResetSidecar {
+        ResetSidecar {
+            path: sidecar_path.to_string_lossy().into_owned(),
+            source_path: sidecar_path.with_extension(""),
+            sidecar_path,
+            snapshot,
+            previous: Value::Null,
+            current: Value::Null,
+            had_ai_work: false,
+        }
+    }
+
+    #[test]
+    fn failed_resets_restore_every_written_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("a.jpg.rrdata");
+        let created = dir.path().join("b.jpg.rrdata");
+        fs::write(&existing, b"{\"adjustments\":null}").unwrap();
+        fs::write(&created, b"{\"adjustments\":null}").unwrap();
+
+        let reset = [
+            reset_entry(existing.clone(), Some(b"{\"rating\":4}".to_vec())),
+            reset_entry(created.clone(), None),
+        ];
+        assert!(rollback_reset_sidecars(&reset));
+        assert_eq!(fs::read(&existing).unwrap(), b"{\"rating\":4}");
+        assert!(!created.exists());
+    }
+
+    #[test]
+    fn rollback_reports_failures_but_still_restores_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("missing-dir").join("a.jpg.rrdata");
+        let restorable = dir.path().join("b.jpg.rrdata");
+        fs::write(&restorable, b"{}").unwrap();
+
+        let reset = [
+            reset_entry(blocked, Some(b"{}".to_vec())),
+            reset_entry(
+                restorable.clone(),
+                Some(json!({"rating": 1}).to_string().into_bytes()),
+            ),
+        ];
+        assert!(!rollback_reset_sidecars(&reset));
+        assert_eq!(
+            fs::read(&restorable).unwrap(),
+            json!({"rating": 1}).to_string().into_bytes()
+        );
+    }
+
+    #[test]
+    fn reset_errors_serialize_as_the_frontend_payload() {
+        let error = ResetAdjustmentsError {
+            kind: ResetAdjustmentsErrorKind::Write,
+            path: "/photos/a.jpg.rrdata".to_string(),
+            message: "disk full".to_string(),
+            rollback_succeeded: true,
+        };
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            json!({
+                "kind": "write",
+                "path": "/photos/a.jpg.rrdata",
+                "message": "disk full",
+                "rollback_succeeded": true,
+            })
+        );
+    }
 }

@@ -164,6 +164,7 @@ pub struct LoadedImage {
     pub image: Arc<DynamicImage>,
     pub is_raw: bool,
     pub as_shot: AsShot,
+    pub source_kind: crate::camera_defaults::ImageSourceKind,
     pub has_gain_map: bool,
     pub source_time: Option<f64>,
     pub footage: bool,
@@ -338,6 +339,7 @@ impl MetadataManager {
 }
 
 pub struct ThumbnailSource {
+    pub source_kind: crate::camera_defaults::ImageSourceKind,
     pub hash: u64,
     pub image: Arc<DynamicImage>,
     pub original_dims: (u32, u32),

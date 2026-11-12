@@ -490,7 +490,7 @@ fn develop_frame(
     size: (u32, u32),
     halt: &Arc<AtomicUsize>,
 ) -> Result<Developed, String> {
-    let (image, exif) =
+    let (image, exif, _) =
         decode_pristine(Path::new(path), path, settings, Some((Arc::clone(halt), 0)))?;
     let mut rgb = fit(image, size);
     if !is_raw_file(path) {

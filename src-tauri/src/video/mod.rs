@@ -378,6 +378,7 @@ pub fn frame_source(
             },
             ..as_shot
         },
+        source_kind: crate::camera_defaults::ImageSourceKind::NonRaw,
         has_gain_map: false,
         source_time: Some(time),
         footage,

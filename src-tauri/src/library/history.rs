@@ -1,9 +1,12 @@
+use crate::app::state::AppState;
+use crate::camera_defaults::{ImageSourceKind, is_raf, persisted_render_adjustments};
 use crate::library::sidecars::{parse_virtual_path, resolve_for_editor, virtual_copy};
 use crate::metadata::history::{self, Snapshot};
 use crate::metadata::sidecar::{ImageMetadata, SIDECAR_VERSION, load_sidecar, update_sidecar};
+use image::GenericImageView;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,14 +63,38 @@ pub async fn history_list(path: String) -> Result<Vec<HistoryEntry>, String> {
     .map_err(|e| e.to_string())
 }
 
+fn editor_state(path: &str, mut adjustments: Value, app_handle: &AppHandle) -> Value {
+    let (source_path, _) = parse_virtual_path(path);
+    if adjustments.is_null() && is_raf(&source_path) {
+        let (kind, dimensions) = app_handle
+            .state::<AppState>()
+            .original_image
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|loaded| loaded.path == path)
+            .map_or((ImageSourceKind::DevelopedRaw, None), |loaded| {
+                (loaded.source_kind, Some(loaded.image.dimensions()))
+            });
+        adjustments = persisted_render_adjustments(&source_path, &adjustments, kind, dimensions);
+        if adjustments["crop"].is_object() {
+            adjustments["crop"]["unit"] = Value::from("px");
+        }
+    }
+    resolve_for_editor(&mut adjustments, &source_path);
+    adjustments
+}
+
 #[tauri::command]
-pub async fn history_state(path: String, id: String) -> Result<Value, String> {
+pub async fn history_state(
+    path: String,
+    id: String,
+    app_handle: AppHandle,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (source_path, _) = parse_virtual_path(&path);
-        let mut adjustments = state_after(&path, &id)
+        let adjustments = state_after(&path, &id)
             .ok_or_else(|| format!("No history step {} for {}", id, path))?;
-        resolve_for_editor(&mut adjustments, &source_path);
-        Ok(adjustments)
+        Ok(editor_state(&path, adjustments, &app_handle))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -202,12 +229,14 @@ fn snapshot_adjustments(path: &str, id: &str) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn snapshot_state(path: String, id: String) -> Result<Value, String> {
+pub async fn snapshot_state(
+    path: String,
+    id: String,
+    app_handle: AppHandle,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (source_path, _) = parse_virtual_path(&path);
-        let mut adjustments = snapshot_adjustments(&path, &id)?;
-        resolve_for_editor(&mut adjustments, &source_path);
-        Ok(adjustments)
+        let adjustments = snapshot_adjustments(&path, &id)?;
+        Ok(editor_state(&path, adjustments, &app_handle))
     })
     .await
     .map_err(|e| e.to_string())?

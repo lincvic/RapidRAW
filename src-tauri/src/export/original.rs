@@ -1,8 +1,7 @@
 use crate::app::settings::AppSettings;
-use crate::decode::image_loader::load_base_image_from_bytes;
+use crate::decode::image_loader::{LoadedBaseImage, load_base_image_with_source_from_bytes};
 use crate::export::settings::OriginalExportOptions;
 use crate::library::file_ops::read_file_mapped;
-use image::DynamicImage;
 use serde::Deserialize;
 use serde_json::Value;
 use std::fs;
@@ -54,13 +53,13 @@ pub fn original_output_path(output_path: &Path) -> PathBuf {
 pub fn load_export_source_image(
     path: &str,
     settings: &AppSettings,
-) -> Result<DynamicImage, String> {
+) -> Result<LoadedBaseImage, String> {
     match read_file_mapped(Path::new(path)) {
-        Ok(mmap) => load_base_image_from_bytes(&mmap, path, false, settings, None)
+        Ok(mmap) => load_base_image_with_source_from_bytes(&mmap, path, false, settings, None)
             .map_err(|e| format!("Failed to load from mmap: {}", e)),
         Err(_) => {
             let bytes = fs::read(path).map_err(|e| e.to_string())?;
-            load_base_image_from_bytes(&bytes, path, false, settings, None)
+            load_base_image_with_source_from_bytes(&bytes, path, false, settings, None)
                 .map_err(|e| format!("Failed to load from bytes: {}", e))
         }
     }

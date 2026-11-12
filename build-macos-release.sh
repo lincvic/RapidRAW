@@ -200,7 +200,11 @@ build_marker="$(mktemp "${TMPDIR:-/tmp}/rapidraw-macos-build.XXXXXX")"
 trap 'rm -f "$build_marker"' EXIT
 find_status_file="$(mktemp "${TMPDIR:-/tmp}/rapidraw-macos-find-status.XXXXXX")"
 trap 'rm -f "$build_marker" "$find_status_file"' EXIT
-npm run tauri -- build --verbose --target "$target_triple" --bundles app,dmg --no-sign
+build_args=(build --verbose --target "$target_triple" --bundles app,dmg --no-sign)
+if [[ "$architecture" == 'arm64' ]]; then
+  build_args+=(--config src-tauri/tauri.macos-aarch64.conf.json)
+fi
+npm run tauri -- "${build_args[@]}"
 
 bundle_dir="$tauri_dir/target/$target_triple/release/bundle"
 app_path="$bundle_dir/macos/RapidRAW.app"

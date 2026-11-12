@@ -38,6 +38,7 @@ import {
   PanoramaProjectionMode,
   PanoramaSettings,
 } from '../../types/library';
+import { navigateAndRunOnSuccess } from '../../utils/asyncNavigation';
 import { MergeModalState, useModalGate } from '../../store/useUIStore';
 
 const SETTINGS_COMMIT_DELAY_MS = 250;
@@ -143,7 +144,7 @@ interface MergeModalProps {
   loadingImageUrl: string | null;
   onCancelSave(): void;
   onClose(): void;
-  onOpenFile(path: string): void;
+  onOpenFile(path: string): Promise<boolean>;
   onSave(): Promise<string | null>;
   onSettingsChange(settings: MergeSettings): Promise<void>;
   onStart(): void;
@@ -267,10 +268,12 @@ export default function MergeModal({
     setIsSaving(false);
   };
 
-  const handleOpen = () => {
-    if (savedPath) {
-      onOpenFile(savedPath);
-      handleClose();
+  const handleOpen = async () => {
+    if (!savedPath) return;
+    try {
+      await navigateAndRunOnSuccess(savedPath, onOpenFile, handleClose);
+    } catch (error) {
+      console.error('Failed to open saved merge:', error);
     }
   };
 

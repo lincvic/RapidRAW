@@ -68,7 +68,8 @@ import { Invokes } from '../../../types/invokes';
 import { OPTION_SEPARATOR, type Option } from '../../../types/ui';
 import { Preset } from '../../../types/editor';
 import { takeHistoryRecord, useEditorStore } from '../../../store/useEditorStore';
-import { debouncedSave, useEditorActions, useHoverPreview } from '../../../hooks/useEditorActions';
+import { flushPendingSave } from '../../../services/editorPersistence';
+import { useEditorActions, useHoverPreview } from '../../../hooks/useEditorActions';
 import {
   MenuEntry,
   clearPresetSource,
@@ -889,32 +890,29 @@ export default function PresetsPanel({ onNavigateToCommunity }: PresetsPanelProp
     expandedFolders,
   ]);
 
-  const resolvePresetAiMasks = useCallback(
-    (presetName: string) => {
-      const { selectedImage, adjustments: applied } = useEditorStore.getState();
-      const path = selectedImage?.path;
-      if (!path) return;
+  const resolvePresetAiMasks = useCallback((presetName: string) => {
+    const { selectedImage, adjustments: applied } = useEditorStore.getState();
+    const path = selectedImage?.path;
+    if (!path) return;
 
-      debouncedSave.flush();
-      invoke(Invokes.ApplyAdjustmentsToPaths, {
-        paths: [path],
-        adjustments: applied,
-        ...(takeHistoryRecord(applied) ?? { historyKind: 'preset', historyLabel: presetName }),
+    flushPendingSave(path)
+      .then(() =>
+        invoke(Invokes.ApplyAdjustmentsToPaths, {
+          paths: [path],
+          adjustments: applied,
+          ...(takeHistoryRecord(applied) ?? { historyKind: 'preset', historyLabel: presetName }),
+        }),
+      )
+      .then(() => invoke<any>(Invokes.LoadMetadata, { path }))
+      .then((meta) => {
+        if (!meta?.adjustments?.masks) return;
+        useEditorStore.getState().applyAsyncAdjustments(path, (current) => ({
+          ...current,
+          masks: mergeAiMaskResults(current.masks || [], meta.adjustments.masks),
+        }));
       })
-        .then(() => invoke<any>(Invokes.LoadMetadata, { path }))
-        .then((meta) => {
-          if (!meta?.adjustments?.masks || useEditorStore.getState().selectedImage?.path !== path) return;
-          setEditor((state) => ({
-            adjustments: {
-              ...state.adjustments,
-              masks: mergeAiMaskResults(state.adjustments.masks || [], meta.adjustments.masks),
-            },
-          }));
-        })
-        .catch((err) => console.error('Failed to resolve preset AI masks:', err));
-    },
-    [setEditor],
-  );
+      .catch((err) => console.error('Failed to resolve preset AI masks:', err));
+  }, []);
 
   const handlePresetHover = (preset: Preset) => {
     if (activeItem || preset.id === activePresetId) {

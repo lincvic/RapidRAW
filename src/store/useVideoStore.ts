@@ -29,6 +29,8 @@ import { forgetSentPatches, loadImage } from '../utils/backendPayload';
 import { isSameValue } from '../utils/editHistory';
 import { animateLook, lookTimeOf, recordLookEdit } from '../utils/video/lookAnimation';
 import type { WhiteBalance } from '../utils/whiteBalance';
+import type { LoadMetadataResult } from '../types/imageLoading';
+import { initializeAdjustmentLoad } from '../utils/rafCameraDefaults';
 import { adjustmentsFromMetadata } from '../utils/developDefaults';
 import {
   allItems,
@@ -579,7 +581,7 @@ const showEditorLook = (project = getVideo().project) => {
     time: editorLookTime(project, item, playhead),
     adjustments: changed ? look : current,
   };
-  if (changed) useEditorStore.getState().setEditor({ adjustments: look });
+  if (changed) useEditorStore.setState({ adjustments: look });
 };
 
 const flushEditorLook = () => {
@@ -680,31 +682,33 @@ const showInEditor = (
   const height = loaded?.height ?? info.height;
   const uncropped = editor.uncroppedAdjustedPreviewUrl;
   setVideo({ editorItemId: itemId });
-  editor.setEditor({
-    selectedImage: {
-      path,
-      isReady: true,
-      isRaw: loaded?.is_raw ?? info.isRaw,
-      exif: loaded?.exif ?? info.exif ?? null,
-      metadata: loaded?.metadata ?? null,
-      asShotWhiteBalance: loaded?.as_shot_white_balance,
-      hasCameraMatch: loaded?.has_camera_match,
-      thumbnailUrl: useProcessStore.getState().thumbnails[path] ?? '',
-      width,
-      height,
+  editor.showVideoFrame(
+    {
+      selectedImage: {
+        path,
+        isReady: true,
+        isRaw: loaded?.is_raw ?? info.isRaw,
+        exif: loaded?.exif ?? info.exif ?? null,
+        metadata: loaded?.metadata ?? null,
+        asShotWhiteBalance: loaded?.as_shot_white_balance,
+        hasCameraMatch: loaded?.has_camera_match,
+        thumbnailUrl: useProcessStore.getState().thumbnails[path] ?? '',
+        width,
+        height,
+      },
+      originalSize: { width, height },
+      activeMaskId: null,
+      activeMaskContainerId: null,
+      activeAiPatchContainerId: null,
+      activeAiSubMaskId: null,
+      interactivePatch: null,
+      uncroppedAdjustedPreviewUrl: null,
+      ...(sameItem ? {} : { previewOverride: null, ...canvasToolState() }),
     },
-    originalSize: { width, height },
-    adjustments: look,
-    activeMaskId: null,
-    activeMaskContainerId: null,
-    activeAiPatchContainerId: null,
-    activeAiSubMaskId: null,
-    interactivePatch: null,
-    uncroppedAdjustedPreviewUrl: null,
-    ...(sameItem ? {} : { previewOverride: null, ...canvasToolState() }),
-  });
+    look,
+    historyKey(path, itemId),
+  );
   releasePreviewUrl(uncropped);
-  editor.resetHistory(look, historyKey(path, itemId));
 };
 
 let installed: { key: string; path: string; target: string; frame: InstalledFrame } | null = null;
@@ -791,8 +795,16 @@ const installFrame = async (
   }
 };
 
-export const readSidecarLook = async (path: string) => {
-  const metadata = await invoke<{ adjustments?: unknown } | null>(Invokes.LoadMetadata, { path }).catch(() => null);
+export const readSidecarLook = async (path: string, info: MediaInfo) => {
+  const metadata = await invoke<LoadMetadataResult | null>(Invokes.LoadMetadata, { path }).catch(() => null);
+  if (
+    metadata?.cameraDefaultsEligible &&
+    metadata.cameraDefaults?.crop &&
+    metadata.cameraDefaults.canvasWidth === info.width &&
+    metadata.cameraDefaults.canvasHeight === info.height
+  ) {
+    return initializeAdjustmentLoad(metadata).adjustments;
+  }
   const adjustments = metadata?.adjustments;
   return adjustments && typeof adjustments === 'object' && !(adjustments as { is_null?: boolean }).is_null
     ? adjustmentsFromMetadata(adjustments)
@@ -934,7 +946,7 @@ const syncEditorToPlayhead = async () => {
     session.kind === 'clip'
       ? editor.selectedImage?.path === media.path
         ? editor.adjustments
-        : ((await readSidecarLook(media.path)) ?? structuredClone(INITIAL_ADJUSTMENTS))
+        : ((await readSidecarLook(media.path, info)) ?? structuredClone(INITIAL_ADJUSTMENTS))
       : lookAt(project, clip, time);
   if (session.kind === 'clip') await editorLoaded(media.path);
   if (stale()) return;
@@ -1129,7 +1141,7 @@ export const prepareMedia = async (paths: Array<string>): Promise<Array<Prepared
   return Promise.all(
     usable.map(async (entry, index) => ({
       ...entry,
-      look: entry.kind === 'video' || entry.kind === 'image' ? await readSidecarLook(entry.path) : null,
+      look: entry.kind === 'video' || entry.kind === 'image' ? await readSidecarLook(entry.path, entry.info) : null,
       ...(refs[index] ? { immich: refs[index] } : {}),
     })),
   );
@@ -1718,22 +1730,24 @@ export const addToProjectFile = async (path: string, paths: Array<string>) => {
 
 const releaseEditor = () => {
   const editor = useEditorStore.getState();
-  editor.setEditor({
-    selectedImage: null,
-    finalPreviewUrl: null,
-    uncroppedAdjustedPreviewUrl: null,
-    histogram: null,
-    waveform: null,
-    adjustments: INITIAL_ADJUSTMENTS,
-    previewOverride: null,
-    activeMaskId: null,
-    activeMaskContainerId: null,
-    activeAiPatchContainerId: null,
-    activeAiSubMaskId: null,
-    interactivePatch: null,
-    ...canvasToolState(),
-  });
-  editor.resetHistory(INITIAL_ADJUSTMENTS, null);
+  editor.showVideoFrame(
+    {
+      selectedImage: null,
+      finalPreviewUrl: null,
+      uncroppedAdjustedPreviewUrl: null,
+      histogram: null,
+      waveform: null,
+      previewOverride: null,
+      activeMaskId: null,
+      activeMaskContainerId: null,
+      activeAiPatchContainerId: null,
+      activeAiSubMaskId: null,
+      interactivePatch: null,
+      ...canvasToolState(),
+    },
+    INITIAL_ADJUSTMENTS,
+    null,
+  );
 };
 
 export const closeVideoSession = () => {

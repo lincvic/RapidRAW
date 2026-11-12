@@ -190,7 +190,7 @@ useVideoStore.subscribe((state, prev) => {
     .setEditor((editor) =>
       editor.showOriginal || editor.compareView !== 'off'
         ? { showOriginal: false, previewOverride: null, compareView: 'off' }
-        : editor,
+        : {},
     );
 });
 

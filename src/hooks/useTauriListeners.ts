@@ -6,8 +6,8 @@ import { Status } from '../types/export';
 import { Invokes } from '../types/invokes';
 import { ImageFlag } from '../types/library';
 import { LibraryViewMode } from '../types/settings';
-import { ImageDefaults, WaveformData } from '../types/editor';
-import { Adjustments, MaskContainer } from '../utils/adjustments';
+import { WaveformData } from '../types/editor';
+import { MaskContainer } from '../utils/adjustments';
 import { AiJobsStatus, JobKind, JobStatus, JobUpdate, OpenedFiles, useProcessStore } from '../store/useProcessStore';
 import { useEditorStore } from '../store/useEditorStore';
 import { useUIStore } from '../store/useUIStore';
@@ -16,7 +16,7 @@ import { isLibraryViewId } from '../store/useNavigatorStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { getVideo } from '../store/useVideoStore';
 import { photoEditorImage, shownContent } from '../store/videoIntegration';
-import { adjustmentsFromMetadata, fetchImageDefaults } from '../utils/developDefaults';
+import { fetchImageDefaults } from '../utils/developDefaults';
 import { globalImageCache } from '../utils/ImageLRUCache';
 import { KeywordPath, sameKeywords } from '../utils/keywords';
 import { refreshLibrarySearch } from './useSortedLibrary';
@@ -121,14 +121,12 @@ interface TauriListenerProps {
   refreshAllFolderTrees: () => void;
   handleSelectSubfolder: (path: string, isNewRoot?: boolean, preloadedImages?: any[], expandParents?: boolean) => void;
   refreshImageList: () => void;
-  prevAdjustmentsRef: React.RefObject<{ path: string; adjustments: Adjustments } | null>;
 }
 
 export function useTauriListeners({
   refreshAllFolderTrees,
   handleSelectSubfolder,
   refreshImageList,
-  prevAdjustmentsRef,
 }: TauriListenerProps) {
   const refs = useRef({ refreshAllFolderTrees, handleSelectSubfolder, refreshImageList });
 
@@ -140,20 +138,20 @@ export function useTauriListeners({
     const selectedImage = photoEditorImage();
     if (!selectedImage) return;
     const path = selectedImage.path;
-    const [metadata, imageDefaults]: [{ adjustments: unknown }, ImageDefaults] = await Promise.all([
-      invoke<{ adjustments: unknown }>(Invokes.LoadMetadata, { path }),
-      fetchImageDefaults(path),
-    ]);
-    if (useEditorStore.getState().selectedImage?.path !== path) return;
-    useEditorStore.getState().setEditor({ imageDefaults });
-    if (!selectedImage.isReady) return;
-    const { selectedImage: current, history, adjustments, setEditor, resetHistory } = useEditorStore.getState();
-    if (current?.path !== path || history.length !== 1 || adjustments !== history[0]) return;
-    const fresh = adjustmentsFromMetadata(metadata.adjustments);
-    if (JSON.stringify(fresh) === JSON.stringify(adjustments)) return;
-    if (prevAdjustmentsRef.current) prevAdjustmentsRef.current = { path, adjustments: fresh };
-    setEditor({ adjustments: fresh });
-    resetHistory(fresh);
+    const generation = useEditorStore.getState().adjustmentSessionGeneration;
+    const imageDefaults = await fetchImageDefaults(path);
+    const editor = useEditorStore.getState();
+    if (photoEditorImage()?.path !== path || editor.adjustmentSessionGeneration !== generation) return;
+    editor.setEditor({ imageDefaults });
+    const context = editor.adjustmentLoadContext;
+    if (
+      editor.selectedImage?.isReady &&
+      context?.reconciled &&
+      !context.dirty &&
+      context.persistedAdjustments === null
+    ) {
+      editor.beginAdjustmentReload(path);
+    }
   };
   const refreshOpenUneditedImageRef = useRef(refreshOpenUneditedImage);
   refreshOpenUneditedImageRef.current = refreshOpenUneditedImage;
@@ -546,11 +544,9 @@ export function useTauriListeners({
         if (!isEffectActive) return;
         useEditorStore.getState().setEditor((state) => {
           const { [event.payload]: _, ...aiDenoiseProgress } = state.aiDenoiseProgress;
-          return {
-            aiDenoiseProgress,
-            ...(state.selectedImage?.path === event.payload ? { adjustments: { ...state.adjustments } } : {}),
-          };
+          return { aiDenoiseProgress };
         });
+        useEditorStore.getState().applyAsyncAdjustments(event.payload, (current) => ({ ...current }));
       }),
       listen<{ path: string; error: string }>('ai-denoise-error', (event) => {
         if (!isEffectActive) return;
@@ -558,13 +554,9 @@ export function useTauriListeners({
         toast.error(`AI denoise failed: ${error}`);
         useEditorStore.getState().setEditor((state) => {
           const { [path]: _, ...aiDenoiseProgress } = state.aiDenoiseProgress;
-          return {
-            aiDenoiseProgress,
-            ...(state.selectedImage?.path === path
-              ? { adjustments: { ...state.adjustments, aiDenoiseEnabled: false } }
-              : {}),
-          };
+          return { aiDenoiseProgress };
         });
+        useEditorStore.getState().applyAsyncAdjustments(path, (current) => ({ ...current, aiDenoiseEnabled: false }));
       }),
       listen<{ path: string; progress: number }>('ai-upscale-progress', (event) => {
         if (!isEffectActive) return;
@@ -577,11 +569,9 @@ export function useTauriListeners({
         if (!isEffectActive) return;
         useEditorStore.getState().setEditor((state) => {
           const { [event.payload]: _, ...aiUpscaleProgress } = state.aiUpscaleProgress;
-          return {
-            aiUpscaleProgress,
-            ...(state.selectedImage?.path === event.payload ? { adjustments: { ...state.adjustments } } : {}),
-          };
+          return { aiUpscaleProgress };
         });
+        useEditorStore.getState().applyAsyncAdjustments(event.payload, (current) => ({ ...current }));
       }),
       listen<{ path: string; error: string }>('ai-upscale-error', (event) => {
         if (!isEffectActive) return;
@@ -589,13 +579,9 @@ export function useTauriListeners({
         toast.error(`RapidRes failed: ${error}`);
         useEditorStore.getState().setEditor((state) => {
           const { [path]: _, ...aiUpscaleProgress } = state.aiUpscaleProgress;
-          return {
-            aiUpscaleProgress,
-            ...(state.selectedImage?.path === path
-              ? { adjustments: { ...state.adjustments, aiUpscaleEnabled: false } }
-              : {}),
-          };
+          return { aiUpscaleProgress };
         });
+        useEditorStore.getState().applyAsyncAdjustments(path, (current) => ({ ...current, aiUpscaleEnabled: false }));
       }),
       listen<{ path: string; progress: number }>('ai-shake-reduction-progress', (event) => {
         if (!isEffectActive) return;
@@ -608,11 +594,9 @@ export function useTauriListeners({
         if (!isEffectActive) return;
         useEditorStore.getState().setEditor((state) => {
           const { [event.payload]: _, ...aiShakeReductionProgress } = state.aiShakeReductionProgress;
-          return {
-            aiShakeReductionProgress,
-            ...(state.selectedImage?.path === event.payload ? { adjustments: { ...state.adjustments } } : {}),
-          };
+          return { aiShakeReductionProgress };
         });
+        useEditorStore.getState().applyAsyncAdjustments(event.payload, (current) => ({ ...current }));
       }),
       listen<{ path: string; error: string }>('ai-shake-reduction-error', (event) => {
         if (!isEffectActive) return;
@@ -620,13 +604,11 @@ export function useTauriListeners({
         toast.error(`Shake Reduction failed: ${error}`);
         useEditorStore.getState().setEditor((state) => {
           const { [path]: _, ...aiShakeReductionProgress } = state.aiShakeReductionProgress;
-          return {
-            aiShakeReductionProgress,
-            ...(state.selectedImage?.path === path
-              ? { adjustments: { ...state.adjustments, shakeReductionEnabled: false } }
-              : {}),
-          };
+          return { aiShakeReductionProgress };
         });
+        useEditorStore
+          .getState()
+          .applyAsyncAdjustments(path, (current) => ({ ...current, shakeReductionEnabled: false }));
       }),
       listen<AiJobsStatus>('ai-jobs-status', (event) => {
         if (!isEffectActive) return;
@@ -659,24 +641,22 @@ export function useTauriListeners({
         'ai-job-result',
         (event) => {
           const { path, subMasks, maps, noResults } = event.payload;
-          const { patchesSentToBackend, setEditor } = useEditorStore.getState();
+          const { patchesSentToBackend, applyAsyncAdjustments } = useEditorStore.getState();
           if (!isEffectActive || photoEditorImage()?.path !== path) return;
 
           noResults.forEach((noResult) => toast.error(`AI Mask: ${noResult}`));
           Object.keys(subMasks).forEach((id) => patchesSentToBackend.delete(id));
-          setEditor((state) => ({
-            adjustments: {
-              ...state.adjustments,
-              ...maps,
-              masks: state.adjustments.masks?.map((container: MaskContainer) => ({
-                ...container,
-                subMasks: container.subMasks.map((subMask) =>
-                  subMasks[subMask.id]
-                    ? { ...subMask, parameters: { ...subMask.parameters, ...subMasks[subMask.id] } }
-                    : subMask,
-                ),
-              })),
-            },
+          applyAsyncAdjustments(path, (current) => ({
+            ...current,
+            ...maps,
+            masks: current.masks?.map((container: MaskContainer) => ({
+              ...container,
+              subMasks: container.subMasks.map((subMask) =>
+                subMasks[subMask.id]
+                  ? { ...subMask, parameters: { ...subMask.parameters, ...subMasks[subMask.id] } }
+                  : subMask,
+              ),
+            })),
           }));
         },
       ),

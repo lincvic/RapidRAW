@@ -88,6 +88,7 @@ import {
   newVideoProject,
   newVideoProjectFrom,
   openTimelapseDialog,
+  photoEditorImage,
   projectsToAddTo,
   timelapsePhotos,
   videoKind,
@@ -102,7 +103,6 @@ import { Option, OPTION_SEPARATOR, Panel } from '../types/ui';
 import { EditInApp } from '../types/settings';
 import { colorLabelMenu, flagMenu, ratingMenu } from '../utils/metadataMenus';
 import {
-  Adjustments,
   AutoAdjustMode,
   getAiDenoiseEnablePatch,
   INITIAL_ADJUSTMENTS,
@@ -114,13 +114,12 @@ import TaggingSubMenu from '../components/panel/library/TaggingSubMenu';
 import {
   adjustmentsCopySource,
   buildAutoAdjustModeOptions,
-  debouncedSave,
-  reloadAdjustmentsForPaths,
+  applyBackendAdjustmentMutation,
   useEditorActions,
 } from './useEditorActions';
 import { useLibraryActions } from './useLibraryActions';
 import { transferFiles } from './useFileOperations';
-import { globalImageCache } from '../utils/ImageLRUCache';
+import { discardPendingSave, flushPendingSave } from '../services/editorPersistence';
 import { immichAlbumOf, isImmichAlbumId, isImmichPath, removeFromImmichAlbum } from '../utils/immichApi';
 import { useImmichStore } from '../store/useImmichStore';
 import {
@@ -256,7 +255,7 @@ export const albumCreateOptions = (t: TFunction, target: string | null, parent: 
 ];
 
 export interface UseAppContextMenusProps {
-  handleImageSelect: (path: string) => void;
+  handleImageSelect: (path: string) => Promise<boolean>;
   handleBackToLibrary: () => void;
   handleRenameFiles: (paths: string[]) => void;
   handleImportClick: (path: string) => void;
@@ -392,11 +391,10 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
 
   const handleEditInApp = useCallback(
     async (path: string, app: EditInApp) => {
-      const { selectedImage, adjustments } = useEditorStore.getState();
+      const selectedImage = photoEditorImage();
       const sessionId = crypto.randomUUID();
       let running = true;
       let cancelled = false;
-      debouncedSave.flush();
       const toastId = toast.info(t('contextMenus.toasts.editInWaiting', { app: app.name }), {
         autoClose: false,
         closeOnClick: false,
@@ -407,17 +405,20 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
         },
       });
       try {
+        if (selectedImage) await flushPendingSave(selectedImage.path);
+        if (cancelled) return;
+        const image = photoEditorImage();
         const newPath = await invoke<string | null>(Invokes.EditInApp, {
           path,
           app,
           sessionId,
-          currentEditAdjustments: selectedImage?.path === path ? adjustments : null,
+          currentEditAdjustments: image?.isReady && image.path === path ? useEditorStore.getState().adjustments : null,
         });
         running = false;
         toast.dismiss(toastId);
         await props.refreshImageList();
         if (newPath) {
-          props.handleImageSelect(newPath);
+          await props.handleImageSelect(newPath);
         } else if (!cancelled) {
           toast.info(t('contextMenus.toasts.editInNoOutput', { app: app.name }));
         }
@@ -458,8 +459,16 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
 
       if (!selectedImage) return;
 
-      const resetEditor = (resetData: Adjustments) =>
-        setAdjustments(() => resetData, t('contextMenus.editor.resetAdjustments'), { historyKind: 'reset' });
+      const resetEditor = async (toNeutral = false) => {
+        if (videoKind() === 'none') {
+          await handleResetAdjustments([selectedImage.path], toNeutral);
+          return;
+        }
+        const defaults = toNeutral ? structuredClone(INITIAL_ADJUSTMENTS) : await getOpenImageDefaults();
+        setAdjustments(() => ({ ...defaults, aiPatches: [] }), t('contextMenus.editor.resetAdjustments'), {
+          historyKind: 'reset',
+        });
+      };
 
       const history = editHistory();
 
@@ -677,9 +686,7 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
                 : t('contextMenus.editor.confirmReset'),
               icon: Check,
               isDestructive: true,
-              onClick: async () => {
-                resetEditor({ ...(await getOpenImageDefaults()), aiPatches: [] });
-              },
+              onClick: () => resetEditor(),
             },
             ...(openImageHasCustomDefaults()
               ? [
@@ -687,7 +694,7 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
                     label: t('contextMenus.editor.resetToNeutral'),
                     icon: Eraser,
                     isDestructive: true,
-                    onClick: () => resetEditor({ ...structuredClone(INITIAL_ADJUSTMENTS), aiPatches: [] }),
+                    onClick: () => resetEditor(true),
                   },
                 ]
               : []),
@@ -705,6 +712,7 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
       buildColorLabelMenu,
       handleKeywordsChanged,
       buildEditInOptions,
+      handleResetAdjustments,
       setAdjustments,
       showContextMenu,
       t,
@@ -772,7 +780,7 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
             disabled: !single,
             icon: Clapperboard,
             label: t('contextMenus.thumbnail.openVideoProject'),
-            onClick: () => props.handleImageSelect(finalSelection[0]),
+            onClick: () => void props.handleImageSelect(finalSelection[0]),
             shortcut: openShortcut,
           },
           { type: OPTION_SEPARATOR },
@@ -918,20 +926,18 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
           handleAutoAdjustments(mode);
         }
         if (batchPaths.length === 0) return;
-        batchPaths.forEach((p) => globalImageCache.delete(p));
-
-        invoke(Invokes.ApplyAutoAdjustmentsToPaths, { paths: batchPaths, mode })
-          .then(() => reloadAdjustmentsForPaths(batchPaths))
-          .catch((err) => {
-            console.error('Failed to apply auto adjustments to paths:', err);
-            toast.error(t('contextMenus.toasts.failedApplyAuto', { err }));
-          });
+        applyBackendAdjustmentMutation(batchPaths, () =>
+          invoke(Invokes.ApplyAutoAdjustmentsToPaths, { paths: batchPaths, mode }),
+        ).catch((err) => {
+          console.error('Failed to apply auto adjustments to paths:', err);
+          toast.error(t('contextMenus.toasts.failedApplyAuto', { err }));
+        });
       };
 
-      const onExportClick = () => {
+      const onExportClick = async () => {
         setLibrary({ multiSelectedPaths: finalSelection });
         if (activeView === 'editor' && selectedImage && selectedImage.path !== path) {
-          props.handleImageSelect(path);
+          if (!(await props.handleImageSelect(path))) return;
         }
         setPanel(Panel.Export);
       };
@@ -983,7 +989,7 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
                 disabled: !isSingleSelection,
                 icon: Edit,
                 label: editLabel(t, path),
-                onClick: () => props.handleImageSelect(finalSelection[0]),
+                onClick: () => void props.handleImageSelect(finalSelection[0]),
                 shortcut: openShortcut,
               },
               exportOption,
@@ -1586,7 +1592,13 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
                   icon: Check,
                   isDestructive: true,
                   onClick: async () => {
-                    const afterDelete = () => {
+                    const editingPath = photoEditorImage()?.path;
+                    const editingInFolder = editingPath && isPathWithin(editingPath, targetPath);
+                    const afterDelete = async () => {
+                      if (editingInFolder) {
+                        if (photoEditorImage()?.path === editingPath) useEditorStore.getState().clearEditorSession();
+                        await discardPendingSave(editingPath);
+                      }
                       const isCurrentInTarget =
                         currentFolderPath === targetPath ||
                         currentFolderPath?.startsWith(targetPath + '/') ||
@@ -1617,6 +1629,7 @@ export function useAppContextMenus(latestProps: UseAppContextMenusProps) {
                       props.refreshAllFolderTrees();
                     };
                     try {
+                      if (editingInFolder) await flushPendingSave(editingPath);
                       await removeFolder(targetPath, afterDelete);
                     } catch (err) {
                       toast.error(t('contextMenus.toasts.failedDeleteFolder', { err }));

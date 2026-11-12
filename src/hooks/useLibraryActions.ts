@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
 import { toast } from 'react-toastify';
 import { useLibraryStore } from '../store/useLibraryStore';
-import { canvasToolState, useEditorStore } from '../store/useEditorStore';
+import { useEditorStore } from '../store/useEditorStore';
 import { useUIStore } from '../store/useUIStore';
 import { isProjectPath, photoEditorImage, videoKind } from '../store/videoIntegration';
 import { Invokes } from '../types/invokes';
@@ -65,19 +65,7 @@ export const clearLibrarySelection = () => {
 
   if (videoKind() === 'project') return;
 
-  useEditorStore.getState().setEditor({
-    selectedImage: null,
-    finalPreviewUrl: null,
-    uncroppedAdjustedPreviewUrl: null,
-    histogram: null,
-    waveform: null,
-    activeMaskId: null,
-    activeMaskContainerId: null,
-    activeAiPatchContainerId: null,
-    activeAiSubMaskId: null,
-    ...canvasToolState(),
-    activeRelightLightId: null,
-  });
+  useEditorStore.getState().clearEditorSession();
 };
 
 interface MetadataSnapshot {
@@ -412,7 +400,7 @@ export const editKeywords = async (paths: string[], change: KeywordChange, notif
   );
 };
 
-export function useLibraryActions(handleImageSelect?: (path: string, openInEditor?: boolean) => void) {
+export function useLibraryActions(handleImageSelect?: (path: string, openInEditor?: boolean) => Promise<boolean>) {
   const handleRate = useCallback((newRating: number, paths?: string[], toggle = true) => {
     const { imageRatings, imageList, setLibrary } = useLibraryStore.getState();
 
@@ -599,7 +587,7 @@ export function useLibraryActions(handleImageSelect?: (path: string, openInEdito
             setLibrary({ multiSelectedPaths: [p], libraryActivePath: p, selectionAnchorPath: p });
           }
           if (handleImageSelect) {
-            handleImageSelect(p, false);
+            void handleImageSelect(p, false);
           }
         },
       });
@@ -618,11 +606,17 @@ export function useLibraryActions(handleImageSelect?: (path: string, openInEdito
         updateLibraryActivePath: !inEditor,
         visibleImagePaths,
         onSimpleClick: (p: string, isAlreadySelected: boolean) => {
-          if (!isAlreadySelected) {
-            setLibrary({ multiSelectedPaths: [p] });
+          const commitSelection = () => {
+            if (!isAlreadySelected) setLibrary({ multiSelectedPaths: [p] });
+            setLibrary({ selectionAnchorPath: p });
+          };
+          if (handleImageSelect) {
+            void handleImageSelect(p).then((selected) => {
+              if (selected) commitSelection();
+            });
+          } else {
+            commitSelection();
           }
-          if (handleImageSelect) handleImageSelect(p);
-          setLibrary({ selectionAnchorPath: p });
         },
       });
     },

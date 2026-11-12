@@ -2,7 +2,7 @@ import i18n from 'i18next';
 import { ClipSettings, Ticks } from '../types/video';
 import { clipSettingsOf, sequenceDuration, trimRange } from '../utils/video/model';
 import { frameTicks, snapTicks, ticksToSeconds } from '../utils/video/time';
-import { debouncedSetHistory, useEditorStore } from './useEditorStore';
+import { useEditorStore } from './useEditorStore';
 import { getVideo } from './useVideoStore';
 import { pause } from './videoPlayback';
 
@@ -25,16 +25,12 @@ const clipContext = () => {
 };
 
 const updateClipSettings = (update: (current: ClipSettings) => ClipSettings, label: string) => {
-  debouncedSetHistory.flush();
-  useEditorStore.getState().setEditor((state) => {
-    const current = clipSettingsOf(state.adjustments.video);
-    const next = update(current);
-    if (sameSettings(current, next)) return state;
-    const adjustments = { ...state.adjustments, video: isDefault(next) ? null : next };
-    debouncedSetHistory(adjustments, label);
-    return { adjustments, ...(state.showOriginal ? { showOriginal: false, previewOverride: null } : {}) };
-  });
-  debouncedSetHistory.flush();
+  const { adjustments, applyExplicitAdjustments } = useEditorStore.getState();
+  const current = clipSettingsOf(adjustments.video);
+  const next = update(current);
+  if (!sameSettings(current, next)) {
+    applyExplicitAdjustments({ ...adjustments, video: isDefault(next) ? null : next }, { label });
+  }
 };
 
 export const setTrim = (edge: TrimEdge, time: Ticks) => {

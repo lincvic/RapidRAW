@@ -20,6 +20,7 @@ import { useSettingsStore } from '../store/useSettingsStore';
 import { ImageFlag } from '../types/library';
 import { Invokes } from '../types/invokes';
 import { Status } from '../types/export';
+import { discardPendingSave, flushPendingSave, runAfterEditorSave } from '../services/editorPersistence';
 import { computeSortedLibrary } from './useSortedLibrary';
 
 export const confirmPermanentDelete = (message: string, remove: () => Promise<unknown>) =>
@@ -49,7 +50,7 @@ export const transferFiles = (kind: JobKind.Copy | JobKind.Move, sourcePaths: st
 export function useFileOperations(
   refreshImageList: () => Promise<void>,
   refreshAllFolderTrees: () => Promise<void>,
-  handleImageSelect: (path: string, openInEditor?: boolean) => void,
+  handleImageSelect: (path: string, openInEditor?: boolean) => Promise<boolean>,
   handleBackToLibrary: () => void,
   sortedImageList: any[],
 ) {
@@ -66,18 +67,34 @@ export function useFileOperations(
     async (pathsToDelete: Array<string>, options = { includeAssociated: false }) => {
       if (!pathsToDelete || pathsToDelete.length === 0) return;
 
-      const { libraryActivePath, setLibrary } = useLibraryStore.getState();
-      const selectedImage = photoEditorImage();
-      const { activeView } = useUIStore.getState(); // <-- Check active view
+      const command = options.includeAssociated ? 'delete_files_with_associated' : 'delete_files_from_disk';
+      const includesImage = (paths: string[], path: string) =>
+        paths.includes(path) || paths.includes(path.split('?vc=')[0]);
 
-      // Determine the active path based on the current view
-      const activePath = selectedImage && activeView === 'editor' ? selectedImage.path : libraryActivePath;
-
-      const selectAfterDelete = (deletedPaths: Array<string>) => {
-        if (deletedPaths.length === 0) return;
+      const removeFiles = async (paths: string[], permanently: boolean) => {
+        const { libraryActivePath, setLibrary } = useLibraryStore.getState();
+        const selectedImage = photoEditorImage();
+        const { activeView } = useUIStore.getState();
+        const activePath = selectedImage && activeView === 'editor' ? selectedImage.path : libraryActivePath;
+        let notTrashed: string[] = [];
+        const remove = () =>
+          followProjectDelete(paths, async () => {
+            notTrashed = await invoke<string[]>(command, { paths, permanently });
+          });
+        if (selectedImage && includesImage(paths, selectedImage.path)) {
+          await runAfterEditorSave(selectedImage.path, remove);
+        } else {
+          await remove();
+        }
+        const deletedPaths = paths.filter((path) => !notTrashed.includes(path));
+        const isDeleted = (path: string) => includesImage(deletedPaths, path);
+        if (selectedImage && isDeleted(selectedImage.path)) {
+          if (photoEditorImage()?.path === selectedImage.path) useEditorStore.getState().clearEditorSession();
+          await discardPendingSave(selectedImage.path);
+        }
+        await refreshImageList();
+        if (deletedPaths.length === 0) return notTrashed;
         let nextImagePath: string | null = null;
-        // Deleting an image also deletes its virtual copies.
-        const isDeleted = (path: string) => deletedPaths.includes(path) || deletedPaths.includes(path.split('?vc=')[0]);
         const shownPaths = new Set(
           computeSortedLibrary(useLibraryStore.getState(), useSettingsStore.getState()).map((image) => image.path),
         );
@@ -85,10 +102,7 @@ export function useFileOperations(
           !isDeleted(path) && shownPaths.has(path) && (activeView !== 'editor' || canOpenInEditor(path));
 
         if (activePath) {
-          const physicalPath = activePath.split('?vc=')[0];
-          const isActiveImageDeleted = deletedPaths.some((p) => p === activePath || p === physicalPath);
-
-          if (isActiveImageDeleted) {
+          if (isDeleted(activePath)) {
             const currentIndex = sortedImageList.findIndex((img) => img.path === activePath);
             if (currentIndex !== -1) {
               const nextCandidate = sortedImageList.slice(currentIndex + 1).find((img) => isNextCandidate(img.path));
@@ -112,12 +126,9 @@ export function useFileOperations(
         }
 
         if (selectedImage && activeView === 'editor') {
-          const physicalPath = selectedImage.path.split('?vc=')[0];
-          const isFileBeingEditedDeleted = deletedPaths.some((p) => p === selectedImage.path || p === physicalPath);
-
-          if (isFileBeingEditedDeleted) {
+          if (isDeleted(selectedImage.path)) {
             if (nextImagePath) {
-              handleImageSelect(nextImagePath);
+              await handleImageSelect(nextImagePath);
             } else {
               handleBackToLibrary();
             }
@@ -128,31 +139,16 @@ export function useFileOperations(
           } else {
             setLibrary({ multiSelectedPaths: [], libraryActivePath: null });
           }
-
-          if (selectedImage) {
-            const physicalPath = selectedImage.path.split('?vc=')[0];
-            if (deletedPaths.some((p) => p === selectedImage.path || p === physicalPath)) {
-              useEditorStore.getState().setEditor({ selectedImage: null });
-            }
-          }
         }
+        return notTrashed;
       };
 
       try {
-        const command = options.includeAssociated ? 'delete_files_with_associated' : 'delete_files_from_disk';
-        let notTrashed: string[] = [];
-        await followProjectDelete(pathsToDelete, async () => {
-          notTrashed = await invoke<string[]>(command, { paths: pathsToDelete, permanently: false });
-        });
-        await refreshImageList();
-        selectAfterDelete(pathsToDelete.filter((path) => !notTrashed.includes(path)));
-
+        const notTrashed = await removeFiles(pathsToDelete, false);
         if (notTrashed.length > 0) {
           confirmPermanentDelete(t('library.delete.trashFailedMessage', { count: notTrashed.length }), async () => {
             try {
-              await followProjectDelete(notTrashed, () => invoke(command, { paths: notTrashed, permanently: true }));
-              await refreshImageList();
-              selectAfterDelete(pathsToDelete);
+              await removeFiles(notTrashed, true);
             } catch (err) {
               console.error('Failed to delete files:', err);
               toast.error(`Failed to delete files: ${err}`);
@@ -320,21 +316,26 @@ export function useFileOperations(
   const handleSaveRename = useCallback(
     async (nameTemplate: string) => {
       const { renameTargetPaths, activeView, setUI } = useUIStore.getState();
-      const { selectedImage } = useEditorStore.getState();
+      const selectedImage = photoEditorImage();
       const { libraryActivePath, setLibrary } = useLibraryStore.getState();
 
       if (renameTargetPaths.length > 0 && nameTemplate) {
         try {
+          const editedPath = selectedImage?.path;
+          const editedFile = editedPath?.split('?vc=')[0];
+          const editedIndex = renameTargetPaths.findIndex((path) => path.split('?vc=')[0] === editedFile);
+          if (editedPath && editedIndex !== -1) await flushPendingSave(editedPath);
           const newPaths = await followProjectRename(renameTargetPaths, () =>
             invoke<Array<string>>(Invokes.RenameFiles, { nameTemplate, paths: renameTargetPaths }),
           );
+          const newFile = newPaths[editedIndex]?.split('?vc=')[0];
+          if (editedPath && editedFile && newFile && newFile !== editedFile) await discardPendingSave(editedPath);
 
           await refreshImageList();
 
-          if (selectedImage && renameTargetPaths.includes(selectedImage.path)) {
-            const oldPathIndex = renameTargetPaths.indexOf(selectedImage.path);
-            if (newPaths[oldPathIndex]) {
-              handleImageSelect(newPaths[oldPathIndex], activeView === 'editor');
+          if (editedPath && editedFile && editedIndex !== -1 && photoEditorImage()?.path === editedPath) {
+            if (newFile) {
+              await handleImageSelect(newFile + editedPath.slice(editedFile.length), activeView === 'editor');
             } else if (activeView === 'editor') {
               handleBackToLibrary();
             }

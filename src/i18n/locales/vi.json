@@ -779,6 +779,12 @@
     },
     "externalEdit": {
       "done": "Xong",
+      "errors": {
+        "cancelFailed": "Không thể hủy lần xuất trước để chỉnh sửa bên ngoài.",
+        "notReady": "Nguồn chỉnh sửa bên ngoài chưa sẵn sàng.",
+        "openFailed": "Không thể mở nguồn chỉnh sửa bên ngoài.",
+        "saveFailed": "Không thể lưu thay đổi trước khi thoát."
+      },
       "exporting": "Đang xuất…",
       "savesTo": "Chỉnh bằng phần mềm khác, lưu vào"
     },
@@ -1015,6 +1021,9 @@
         "style": "Phong cách",
         "tool": "Công cụ"
       }
+    },
+    "saveErrors": {
+      "discarded": "Các thay đổi đối với {{name}} không lưu được và đã bị loại bỏ. {{error}}"
     },
     "snapshots": {
       "apply": "Áp dụng",

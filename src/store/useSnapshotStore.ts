@@ -5,7 +5,8 @@ import { toast } from 'react-toastify';
 import { Invokes } from '../types/invokes';
 import type { Snapshot } from '../types/editor';
 import type { Adjustments } from '../utils/adjustments';
-import { debouncedSave, useEditorStore } from './useEditorStore';
+import { flushPendingSave } from '../services/editorPersistence';
+import { useEditorStore } from './useEditorStore';
 import { createVirtualCopy } from './useNavigatorStore';
 import { useUIStore } from './useUIStore';
 
@@ -44,8 +45,8 @@ const run = (path: string, action: () => Promise<unknown>) =>
 export const setRenamingSnapshot = (renamingId: string | null) => useSnapshotStore.setState({ renamingId });
 
 export const createSnapshot = (path: string, from: { stepId?: string; adjustments?: Adjustments } = {}) => {
-  debouncedSave.flush();
   return run(path, async () => {
+    await flushPendingSave(path);
     const existing = await invoke<Snapshot[]>(Invokes.SnapshotList, { path });
     const names = new Set(existing.map((snapshot) => snapshot.name));
     let number = existing.length + 1;
@@ -70,8 +71,8 @@ export const prefetchSnapshot = (path: string, { id, at }: Snapshot) => {
 };
 
 export const applySnapshot = (path: string, snapshot: Snapshot, onApplied: (adjustments: unknown) => void) => {
-  debouncedSave.flush();
-  return prefetchSnapshot(path, snapshot)
+  return flushPendingSave(path)
+    .then(() => prefetchSnapshot(path, snapshot))
     .then((state) => {
       if (isOpenPath(path)) onApplied(state);
     })
@@ -79,8 +80,7 @@ export const applySnapshot = (path: string, snapshot: Snapshot, onApplied: (adju
 };
 
 export const updateSnapshot = (path: string, id: string) => {
-  debouncedSave.flush();
-  return run(path, () => invoke(Invokes.SnapshotUpdate, { path, id }));
+  return run(path, () => flushPendingSave(path).then(() => invoke(Invokes.SnapshotUpdate, { path, id })));
 };
 
 export const renameSnapshot = (path: string, id: string, name: string) =>

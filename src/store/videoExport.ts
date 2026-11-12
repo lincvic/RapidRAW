@@ -17,6 +17,7 @@ import {
   EncoderInfo,
   Interpolation,
   LoudnessTarget,
+  MediaInfo,
   SavedVideoExport,
   Ticks,
   VideoCodec,
@@ -433,12 +434,12 @@ const uniqueOutputs = (outputs: Array<string>) => {
   });
 };
 
-const lookFor = async (path: string): Promise<Adjustments> => {
+const lookFor = async (path: string, info: MediaInfo): Promise<Adjustments> => {
   const editor = useEditorStore.getState();
   if (editor.selectedImage?.path === path && getVideo().session?.kind !== 'project') {
     return structuredClone(editor.adjustments);
   }
-  return (await readSidecarLook(path)) ?? structuredClone(INITIAL_ADJUSTMENTS);
+  return (await readSidecarLook(path, info)) ?? structuredClone(INITIAL_ADJUSTMENTS);
 };
 
 type ExportSnapshot = VideoExportSettings & Pick<VideoExportState, 'span'>;
@@ -451,7 +452,7 @@ const exportSnapshot = (): ExportSnapshot => {
 const buildVideoProject = async (path: string, output: ExportSnapshot): Promise<VideoProject> => {
   const info = (await ensureMedia([path]))[path];
   if (!isMovingVideo(info)) throw new Error(i18n.t('video.export.unreadable'));
-  const look = await lookFor(path);
+  const look = await lookFor(path, info);
   const frame = getCroppedDimensions(info.width, info.height, look.orientationSteps || 0, look.crop);
   const fps = rateFromNumber(info.fps > 0 ? info.fps : 30);
   const project = createProject(fileStem(path), {

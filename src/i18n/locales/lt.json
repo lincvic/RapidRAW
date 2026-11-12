@@ -873,6 +873,12 @@
     },
     "externalEdit": {
       "done": "Atlikta",
+      "errors": {
+        "cancelFailed": "Nepavyko atšaukti ankstesnio išorinio redagavimo eksporto.",
+        "notReady": "Išorinio redagavimo šaltinis neparuoštas.",
+        "openFailed": "Nepavyko atidaryti išorinio redagavimo šaltinio.",
+        "saveFailed": "Nepavyko išsaugoti pakeitimų prieš išeinant."
+      },
       "exporting": "Eksportuojama…",
       "savesTo": "Išorinis redagavimas — išsaugoma į"
     },
@@ -1111,6 +1117,9 @@
         "style": "Stilius",
         "tool": "Įrankis"
       }
+    },
+    "saveErrors": {
+      "discarded": "Nepavyko išsaugoti {{name}} pakeitimų, jie atmesti: {{error}}"
     },
     "snapshots": {
       "apply": "Pritaikyti",

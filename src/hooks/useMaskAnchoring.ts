@@ -33,7 +33,8 @@ export function useMaskAnchoring(isMasking: boolean, isAiEditing: boolean) {
     if (!containerId || !isReady) return;
     let isCurrent = true;
     const timer = setTimeout(async () => {
-      const { adjustments } = useEditorStore.getState();
+      const { adjustments, selectedImage } = useEditorStore.getState();
+      if (!selectedImage) return;
       const sent = findContainer(adjustments, containerId)?.subMasks.filter(
         (subMask: SubMask) => !isBitmapSubMask(subMask),
       );
@@ -56,12 +57,10 @@ export function useMaskAnchoring(isMasking: boolean, isAiEditing: boolean) {
               }),
             }
           : candidate;
-      useEditorStore.getState().setEditor((state) => ({
-        adjustments: {
-          ...state.adjustments,
-          masks: (state.adjustments.masks || []).map(settle),
-          aiPatches: (state.adjustments.aiPatches || []).map(settle),
-        },
+      useEditorStore.getState().applyAsyncAdjustments(selectedImage.path, (current) => ({
+        ...current,
+        masks: (current.masks || []).map(settle),
+        aiPatches: (current.aiPatches || []).map(settle),
       }));
     }, REANCHOR_DELAY_MS);
     return () => {
@@ -104,7 +103,8 @@ export function useMaskAnchoring(isMasking: boolean, isAiEditing: boolean) {
     if (!isRelightPickerActive || !isReady) return;
     let isCurrent = true;
     const timer = setTimeout(async () => {
-      const { adjustments } = useEditorStore.getState();
+      const { adjustments, selectedImage } = useEditorStore.getState();
+      if (!selectedImage) return;
       const sent: Array<RelightLight> = adjustments.relightLights || [];
       if (!sent.length) return;
       const moved = await invoke<Array<RelightLight> | null>(Invokes.ReanchorRelightLights, {
@@ -113,14 +113,12 @@ export function useMaskAnchoring(isMasking: boolean, isAiEditing: boolean) {
       }).catch(() => null);
       if (!moved || !isCurrent) return;
       const updates = new Map(moved.map((light, index) => [light.id, [sent[index], light] as const]));
-      useEditorStore.getState().setEditor((state) => ({
-        adjustments: {
-          ...state.adjustments,
-          relightLights: (state.adjustments.relightLights || []).map((light: RelightLight) => {
-            const update = updates.get(light.id);
-            return update && light === update[0] ? update[1] : light;
-          }),
-        },
+      useEditorStore.getState().applyAsyncAdjustments(selectedImage.path, (current) => ({
+        ...current,
+        relightLights: (current.relightLights || []).map((light: RelightLight) => {
+          const update = updates.get(light.id);
+          return update && light === update[0] ? update[1] : light;
+        }),
       }));
     }, REANCHOR_DELAY_MS);
     return () => {

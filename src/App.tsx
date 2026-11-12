@@ -324,7 +324,6 @@ function App() {
     };
   });
 
-  const isBackendReadyRef = useRef(true);
   const previewJobIdRef = useRef<number>(0);
   const latestRenderedJobIdRef = useRef<number>(0);
   const currentResRef = useRef<number>(1280);
@@ -427,11 +426,9 @@ function App() {
       preloadedDataRef,
       cachedEditStateRef,
       selectedImagePathRef,
-      isBackendReadyRef,
       latestRenderedJobIdRef,
       previewJobIdRef,
       currentResRef,
-      prevAdjustmentsRef,
     }),
     [],
   );
@@ -454,6 +451,7 @@ function App() {
 
   const {
     externalEditSession,
+    isExternalEditReady,
     isFinishing: isExternalEditFinishing,
     finishExternalEdit,
   } = useExternalEditSession(handleImageSelect, handleOpenContainingFolder, handleSelectAlbum);
@@ -557,7 +555,6 @@ function App() {
     refreshAllFolderTrees,
     handleSelectSubfolder,
     refreshImageList: handleLibraryRefresh,
-    prevAdjustmentsRef,
   });
 
   useAndroidBackHandler();
@@ -1168,7 +1165,7 @@ function App() {
             <div className="flex flex-row grow h-full min-h-0">
               {hasLeftPanels && !panelsBesideViewer && leftPanels(false)}
               <div className="relative flex-1 flex flex-col min-w-0">
-                {selectedImage && externalEditSession && (
+                {selectedImage && externalEditSession && isExternalEditReady && (
                   <ExternalEditBar
                     session={externalEditSession}
                     isFinishing={isExternalEditFinishing}

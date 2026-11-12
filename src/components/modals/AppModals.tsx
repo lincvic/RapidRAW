@@ -20,7 +20,7 @@ import { AlbumItem, AlbumGroup, MergeSettings } from '../../types/library';
 import { CopyPasteSettings } from '../../utils/adjustments';
 
 export interface AppModalsProps {
-  handleImageSelect: (path: string) => void;
+  handleImageSelect: (path: string) => Promise<boolean>;
   handleMergeSettingsChange: (settings: MergeSettings) => Promise<void>;
   handleCancelMergeSave: () => void;
   handleSaveMerge: () => Promise<string | null>;
@@ -127,7 +127,7 @@ export default function AppModals(props: AppModalsProps) {
         loadingImageUrl={mergeThumbnail || null}
         onCancelSave={props.handleCancelMergeSave}
         onClose={closeMergeModal}
-        onOpenFile={(path: string) => props.handleImageSelect(path)}
+        onOpenFile={props.handleImageSelect}
         onSave={props.handleSaveMerge}
         onSettingsChange={props.handleMergeSettingsChange}
         onStart={props.handleStartMerge}

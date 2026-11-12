@@ -784,9 +784,9 @@ export const pickCropGeometry = (adjustments: Adjustments): CropGeometry =>
 export const isSameCropGeometry = (a: CropGeometry, b: CropGeometry) =>
   CROP_GEOMETRY_KEYS.every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
 
-export const normalizeLoadedAdjustments = (loadedAdjustments: Adjustments): any => {
+export const normalizeLoadedAdjustments = (loadedAdjustments: Partial<Adjustments> | null | undefined): Adjustments => {
   if (!loadedAdjustments) {
-    return INITIAL_ADJUSTMENTS;
+    return structuredClone(INITIAL_ADJUSTMENTS);
   }
 
   const normalizeSubMasks = (subMasks: any[]) => {
@@ -842,7 +842,7 @@ export const normalizeLoadedAdjustments = (loadedAdjustments: Adjustments): any 
     };
   });
 
-  return withAnchors({
+  const normalized = withAnchors({
     ...INITIAL_ADJUSTMENTS,
     ...loadedAdjustments,
     guidedPerspective: {
@@ -938,6 +938,7 @@ export const normalizeLoadedAdjustments = (loadedAdjustments: Adjustments): any 
     sectionVisibility: undefined,
     sharpnessThreshold: loadedAdjustments.sharpnessThreshold ?? INITIAL_ADJUSTMENTS.sharpnessThreshold,
   } as unknown as Adjustments);
+  return structuredClone(normalized);
 };
 
 const MONOCHROME_ADJUSTMENT_KEYS = [

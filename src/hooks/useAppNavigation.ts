@@ -10,18 +10,15 @@ import { canvasToolState, useEditorStore } from '../store/useEditorStore';
 import { useUIStore } from '../store/useUIStore';
 import { useProcessStore } from '../store/useProcessStore';
 import { useSettingsStore } from '../store/useSettingsStore';
-import { confirmProjectLeave, enterLibrary, routeLibraryOpen } from '../store/videoIntegration';
+import { confirmProjectLeave, enterLibrary, routeLibraryOpen, photoEditorImage } from '../store/videoIntegration';
 import { Invokes } from '../types/invokes';
 import { LibraryViewMode } from '../types/settings';
 import { AlbumItem, ExifSortValues, ImageFile } from '../types/library';
-import { INITIAL_ADJUSTMENTS } from '../utils/adjustments';
-import { loadImage } from '../utils/backendPayload';
-import { adjustmentsFromMetadata } from '../utils/developDefaults';
-import { isSameValue } from '../utils/editHistory';
-import { globalImageCache } from '../utils/ImageLRUCache';
+import type { SelectedImage } from '../types/editor';
+import { createCachedEditorPlaceholder, globalImageCache, type ImageCacheEntry } from '../utils/ImageLRUCache';
 import { decodeImage } from '../utils/decodeImage';
-import { debouncedSave, debouncedSetHistory } from './useEditorActions';
-import { notifyEmbeddedPreview } from './useImageLoader';
+import { flushPendingHistory, flushPendingSave, runEditorTransition } from '../services/editorPersistence';
+import { invalidatePendingPreviewJobs } from '../utils/asyncNavigation';
 import { clearLibrarySelection } from './useLibraryActions';
 import { computeSortedLibrary } from './useSortedLibrary';
 import { getImmichAlbumImages, isImmichAlbumId } from '../utils/immichApi';
@@ -33,13 +30,11 @@ export interface AppNavigationProps {
   refs: {
     transformWrapperRef: React.RefObject<any>;
     preloadedDataRef: React.RefObject<any>;
-    cachedEditStateRef: React.RefObject<any>;
+    cachedEditStateRef: React.RefObject<ImageCacheEntry | null>;
     selectedImagePathRef: React.RefObject<string | null>;
-    isBackendReadyRef: React.RefObject<boolean>;
     latestRenderedJobIdRef: React.RefObject<number>;
     previewJobIdRef: React.RefObject<number>;
     currentResRef: React.RefObject<number>;
-    prevAdjustmentsRef: React.RefObject<any>;
   };
 }
 
@@ -95,11 +90,9 @@ export function useAppNavigation({ refs }: AppNavigationProps) {
     preloadedDataRef,
     cachedEditStateRef,
     selectedImagePathRef,
-    isBackendReadyRef,
     latestRenderedJobIdRef,
     previewJobIdRef,
     currentResRef,
-    prevAdjustmentsRef,
   } = refs;
 
   const folderRequestRef = useRef(0);
@@ -142,13 +135,16 @@ export function useAppNavigation({ refs }: AppNavigationProps) {
     const { setLibrary } = useLibraryStore.getState();
     const { setUI } = useUIStore.getState();
 
-    if (!projectPath && selectedImage?.path && cachedEditStateRef.current) {
+    if (!projectPath && selectedImage?.path && cachedEditStateRef.current?.selectedImage.path === selectedImage.path) {
       globalImageCache.set(selectedImage.path, cachedEditStateRef.current);
     }
     resetEditorView();
 
-    debouncedSave.flush();
-    debouncedSetHistory.flush();
+    // The session stays open in the library, so its queued save is only started early here.
+    if (selectedImage?.path) {
+      flushPendingSave(selectedImage.path).catch((err) => toast.error(`Failed to save changes: ${err}`));
+    }
+    flushPendingHistory();
 
     const lastActivePath = projectPath ?? selectedImage?.path ?? null;
     const isStillVisible =
@@ -177,15 +173,15 @@ export function useAppNavigation({ refs }: AppNavigationProps) {
   }, [backToLibrary]);
 
   const handleImageSelect = useCallback(
-    async (path: string, openInEditor: boolean = true) => {
+    async (path: string, openInEditor: boolean = true): Promise<boolean> => {
       if (openInEditor && findImage(useLibraryStore.getState().imageList, path)?.is_offline) {
         toast.info(i18n.t('library.navigator.fileOffline'));
-        return;
+        return false;
       }
-      if (routeLibraryOpen(path, openInEditor)) return;
+      if (routeLibraryOpen(path, openInEditor)) return false;
       const generation = ++imageSelectGeneration;
-      const { selectedImage, isSliderDragging, resetHistory, stashHistory, setEditor } = useEditorStore.getState();
-      const { setLibrary } = useLibraryStore.getState();
+      const isCurrentSelection = () => generation === imageSelectGeneration;
+      const { selectedImage } = useEditorStore.getState();
       const { setUI } = useUIStore.getState();
       const wasEditorVisible = useUIStore.getState().activeView === 'editor';
 
@@ -193,19 +189,14 @@ export function useAppNavigation({ refs }: AppNavigationProps) {
         setUI({ activeView: 'editor' });
       }
 
-      if (selectedImage?.path === path) return;
-
-      debouncedSave.flush();
-
-      if (selectedImage?.path && cachedEditStateRef.current) {
-        globalImageCache.set(selectedImage.path, cachedEditStateRef.current);
-      }
+      if (selectedImage?.path === path) return true;
 
       const cachedThumb = useProcessStore.getState().thumbnails[path];
       const cachedMedium = useProcessStore.getState().mediumThumbnails[path] || cachedThumb;
 
-      const cached = globalImageCache.get(path);
-      const isFrontendCached = Boolean(cached && cached.selectedImage?.isReady);
+      // A read-only peek: the entry is only taken once the switch commits.
+      const peekedEntry = globalImageCache.get(path);
+      const isFrontendCached = Boolean(peekedEntry);
       const canKeepWgpuLive =
         useSettingsStore.getState().appSettings?.useWgpuRenderer !== false &&
         wasEditorVisible &&
@@ -214,134 +205,118 @@ export function useAppNavigation({ refs }: AppNavigationProps) {
         ? await invoke<boolean>('is_image_cached', { path }).catch(() => false)
         : false;
 
-      if (generation !== imageSelectGeneration) return;
+      if (!isCurrentSelection()) return false;
 
       const keepWgpuLive = canKeepWgpuLive && isCachedInBackend && useEditorStore.getState().wgpuPhase === 'live';
 
       if (!keepWgpuLive) {
-        await decodeImage((isFrontendCached && cached?.finalPreviewUrl) || cachedMedium);
-        if (generation !== imageSelectGeneration) return;
-        setEditor({ wgpuPhase: 'hidden' });
+        await decodeImage((isFrontendCached && peekedEntry?.finalPreviewUrl) || cachedMedium);
+        if (!isCurrentSelection()) return false;
       }
 
-      stashHistory();
-      selectedImagePathRef.current = path;
+      // The outgoing image's saves land before its session is replaced; if they fail it stays open.
+      let didSelect = false;
+      try {
+        flushPendingHistory();
+        await runEditorTransition(
+          useEditorStore.getState().selectedImage?.path,
+          () => {
+            const {
+              selectedImage: outgoing,
+              finalPreviewUrl: previousFinalPreviewUrl,
+              uncroppedAdjustedPreviewUrl: previousUncroppedPreviewUrl,
+              setEditor,
+            } = useEditorStore.getState();
+            const { setLibrary } = useLibraryStore.getState();
+            useEditorStore.getState().stashHistory();
 
-      setLibrary({
-        multiSelectedPaths: selectionWith(path),
-        libraryActivePath: path,
-        selectionAnchorPath: path,
-      });
+            // A cache hit is only a provisional placeholder: the metadata-first loader still runs, and the
+            // image becomes ready once load_metadata and load_image agree on the effective baseline.
+            const outgoingEntry = cachedEditStateRef.current;
+            const cached = globalImageCache.takeForNavigation(
+              path,
+              outgoing?.path && outgoingEntry?.selectedImage.path === outgoing.path
+                ? { key: outgoing.path, entry: outgoingEntry }
+                : undefined,
+            );
+            const imageFile = useLibraryStore.getState().imageList.find((img) => img.path === path);
+            const provisionalImage: SelectedImage = cached
+              ? {
+                  ...cached.selectedImage,
+                  isReady: false,
+                  sourceKind: null,
+                  thumbnailUrl: cachedMedium || cached.selectedImage.thumbnailUrl,
+                }
+              : {
+                  exif: null,
+                  group_id: imageFile?.group_id ?? null,
+                  height: 0,
+                  isRaw: false,
+                  isReady: false,
+                  metadata: null,
+                  path,
+                  sourceKind: null,
+                  thumbnailUrl: cachedMedium,
+                  width: 0,
+                };
 
-      setEditor({
-        showOriginal: false,
-        activeMaskId: null,
-        activeMaskContainerId: null,
-        activeAiPatchContainerId: null,
-        activeAiSubMaskId: null,
-        ...canvasToolState(),
-        activeRelightLightId: null,
-        previewOverride: null,
-      });
+            selectedImagePathRef.current = path;
 
-      setUI({
-        isLibraryExportPanelVisible: false,
-        compactEditorPanelHeightOverride: null,
-      });
+            invalidatePendingPreviewJobs(previewJobIdRef, latestRenderedJobIdRef);
+            currentResRef.current = 0;
 
-      if (isFrontendCached && cached) {
-        setEditor({
-          selectedImage: {
-            ...cached.selectedImage,
-            thumbnailUrl: cachedMedium || cached.selectedImage.thumbnailUrl,
+            useEditorStore.getState().beginImageSelection(provisionalImage, cached?.effectiveAdjustments);
+            setEditor((state) => {
+              if (state.interactivePatch?.url) URL.revokeObjectURL(state.interactivePatch.url);
+              return {
+                ...(keepWgpuLive ? {} : { wgpuPhase: 'hidden' as const }),
+                ...(cached
+                  ? createCachedEditorPlaceholder(cached)
+                  : {
+                      originalSize: { width: 0, height: 0 },
+                      histogram: null,
+                      waveform: null,
+                      finalPreviewUrl: null,
+                      uncroppedAdjustedPreviewUrl: null,
+                    }),
+                interactivePatch: null,
+                showOriginal: false,
+                activeMaskId: null,
+                activeMaskContainerId: null,
+                activeAiPatchContainerId: null,
+                activeAiSubMaskId: null,
+                ...canvasToolState(),
+                activeRelightLightId: null,
+                previewOverride: null,
+              };
+            });
+            if (previousFinalPreviewUrl !== cached?.finalPreviewUrl) {
+              globalImageCache.revokeWhenUnprotected(previousFinalPreviewUrl);
+            }
+            if (previousUncroppedPreviewUrl !== cached?.uncroppedPreviewUrl) {
+              globalImageCache.revokeWhenUnprotected(previousUncroppedPreviewUrl);
+            }
+
+            setLibrary({
+              multiSelectedPaths: selectionWith(path),
+              libraryActivePath: path,
+              selectionAnchorPath: path,
+              isViewLoading: !cached,
+            });
+            setUI({
+              isLibraryExportPanelVisible: false,
+              compactEditorPanelHeightOverride: null,
+            });
+            didSelect = true;
           },
-          originalSize: cached.originalSize,
-          histogram: cached.histogram,
-          waveform: cached.waveform,
-          finalPreviewUrl: cached.finalPreviewUrl,
-          uncroppedAdjustedPreviewUrl: cached.uncroppedPreviewUrl,
-        });
-
-        setEditor({ adjustments: cached.adjustments });
-        resetHistory(cached.adjustments, path, true);
-        prevAdjustmentsRef.current = { path, adjustments: cached.adjustments };
-
-        setLibrary({ isViewLoading: false });
-
-        latestRenderedJobIdRef.current = previewJobIdRef.current;
-        isBackendReadyRef.current = false;
-        currentResRef.current = Infinity;
-
-        loadImage(path)
-          .then((_result: any) => {
-            if (selectedImagePathRef.current !== path) return;
-            isBackendReadyRef.current = true;
-            currentResRef.current = 0;
-            setEditor({ originalSize: { width: _result.width, height: _result.height } });
-            notifyEmbeddedPreview(_result);
-          })
-          .catch((err: any) => {
-            if (selectedImagePathRef.current !== path) return;
-            if (!String(err).includes('cancelled')) console.error('Background load_image failed on cache hit:', err);
-            isBackendReadyRef.current = true;
-            currentResRef.current = 0;
-          });
-
-        invoke(Invokes.LoadMetadata, { path })
-          .then((metadata: any) => {
-            if (selectedImagePathRef.current !== path) return;
-            const freshAdjustments = adjustmentsFromMetadata(metadata.adjustments);
-            if (!isSliderDragging && !isSameValue(cached.adjustments, freshAdjustments)) {
-              setEditor({ adjustments: freshAdjustments });
-              resetHistory(freshAdjustments, path, true);
-              prevAdjustmentsRef.current = { path, adjustments: freshAdjustments };
-              globalImageCache.set(path, { ...cached, adjustments: freshAdjustments });
-            }
-          })
-          .catch((err) => console.error('Failed background metadata sync on cache hit:', err));
-
-        return;
+          isCurrentSelection,
+        );
+      } catch (error) {
+        if (isCurrentSelection()) toast.error(`Failed to save changes: ${error}`);
+        return false;
       }
 
-      isBackendReadyRef.current = true;
-
-      const imageFile = useLibraryStore.getState().imageList.find((img) => img.path === path);
-      setEditor({
-        selectedImage: {
-          exif: null,
-          group_id: imageFile?.group_id ?? null,
-          height: 0,
-          isRaw: false,
-          isReady: false,
-          metadata: null,
-          path,
-          thumbnailUrl: cachedMedium,
-          width: 0,
-        },
-        originalSize: { width: 0, height: 0 },
-        histogram: null,
-        waveform: null,
-        uncroppedAdjustedPreviewUrl: null,
-      });
-
-      setLibrary({ isViewLoading: true });
-
-      setEditor((state) => {
-        const prev = state.finalPreviewUrl;
-        if (prev?.startsWith('blob:') && !globalImageCache.isProtected(prev)) {
-          setTimeout(() => {
-            if (!globalImageCache.isProtected(prev)) {
-              URL.revokeObjectURL(prev);
-            }
-          }, 250);
-        }
-        return { finalPreviewUrl: null };
-      });
-
-      setEditor((state) => {
-        if (state.interactivePatch?.url) URL.revokeObjectURL(state.interactivePatch.url);
-        return { interactivePatch: null };
-      });
+      return didSelect;
     },
     [refs],
   );
@@ -363,16 +338,42 @@ export function useAppNavigation({ refs }: AppNavigationProps) {
       const { pinnedFolders } = appSettings || { pinnedFolders: [] };
       const { setLibrary, sortCriteria, navHistory, navIndex } = useLibraryStore.getState();
       const { setUI } = useUIStore.getState();
-      const { selectedImage, resetHistory, stashHistory, setEditor } = useEditorStore.getState();
+      const selectedImage = photoEditorImage();
       const libraryViewMode = appSettings?.libraryViewMode;
+
+      // Leaving the folder closes the editor session only after its saves land; a failed save keeps it open.
+      if (!preserveEditor && selectedImage) {
+        const generation = ++imageSelectGeneration;
+        let didClear = false;
+        try {
+          flushPendingHistory();
+          await runEditorTransition(
+            selectedImage.path,
+            () => {
+              const { finalPreviewUrl, uncroppedAdjustedPreviewUrl, clearEditorSession } = useEditorStore.getState();
+              selectedImagePathRef.current = null;
+              useEditorStore.getState().stashHistory();
+              clearEditorSession();
+              globalImageCache.revokeWhenUnprotected(finalPreviewUrl);
+              globalImageCache.revokeWhenUnprotected(uncroppedAdjustedPreviewUrl);
+              didClear = true;
+            },
+            () => generation === imageSelectGeneration,
+          );
+        } catch (error) {
+          toast.error(`Failed to save changes: ${error}`);
+          return;
+        }
+        // A newer image selection made while the save drained wins over this folder change.
+        if (!didClear) return;
+      }
 
       if (!skipHistory && path) {
         useLibraryStore.getState().pushNavHistory({ type: 'folder', path });
       }
 
-      const projectPath = preserveEditor ? null : enterLibrary();
-
       if (!preserveEditor) {
+        enterLibrary();
         clearThumbnailQueue();
         setLibrary({
           isViewLoading: true,
@@ -432,14 +433,6 @@ export function useAppNavigation({ refs }: AppNavigationProps) {
               .filter((folder) => !currentExpandedFolders.has(folder))
               .reduce<string | null>((best, folder) => (!best || folder.length < best.length ? folder : best), null);
         if (outermostOpened) loadFolderChildren(outermostOpened).catch(console.error);
-
-        if (!preserveEditor && !projectPath && selectedImage) {
-          debouncedSave.flush();
-          stashHistory();
-          setEditor({ selectedImage: null, finalPreviewUrl: null, uncroppedAdjustedPreviewUrl: null, histogram: null });
-          setEditor({ adjustments: INITIAL_ADJUSTMENTS });
-          resetHistory(INITIAL_ADJUSTMENTS, null);
-        }
 
         const command =
           libraryViewMode === LibraryViewMode.Recursive ? Invokes.ListImagesRecursive : Invokes.ListImagesInDir;

@@ -16,8 +16,11 @@ import {
 import { Adjustments, COPYABLE_ADJUSTMENT_KEYS, DetailsAdjustment } from '../utils/adjustments';
 import { Invokes } from '../types/invokes';
 import { Panel } from '../types/ui';
-import { debouncedSave, getOriginalAdjustments } from './useEditorActions';
+import { flushPendingSave } from '../services/editorPersistence';
+import { getOriginalAdjustments } from './useEditorActions';
 import { globalImageCache, releasePreviewUrl } from '../utils/ImageLRUCache';
+import { adjustmentsForPersistence, structurallyEqual } from '../utils/rafCameraDefaults';
+import type { AdjustmentLoadContext, PersistedAdjustments } from '../types/imageLoading';
 import { prepareAdjustmentsPayload } from '../utils/backendPayload';
 import { calculateTargetResolution, getVisibleImageRegion } from '../utils/previewResolution';
 import { getDevicePixelRatio } from '../utils/displayScale';
@@ -40,6 +43,80 @@ const isSameIgnoringCrop = (a: Adjustments, b: Adjustments) => {
   return true;
 };
 
+interface ImageProcessingBaseline {
+  adjustments: Adjustments;
+  path: string;
+}
+
+interface ImageProcessingAutoSyncOptions {
+  enabled: boolean;
+  includedAdjustments: string[];
+  selectedPaths: string[];
+}
+
+interface ImageProcessingPersistenceInput {
+  adjustmentLoadContext: AdjustmentLoadContext | null;
+  adjustments: Adjustments;
+  autoSync: ImageProcessingAutoSyncOptions;
+  previousBaseline: ImageProcessingBaseline | null;
+  selectedImage: { isReady: boolean; path: string } | null;
+}
+
+interface ImageProcessingPersistenceDecision {
+  autoSync: { adjustments: Partial<Adjustments>; paths: string[] } | null;
+  nextBaseline: ImageProcessingBaseline | null;
+  persisted: PersistedAdjustments | undefined;
+}
+
+/**
+ * Decides whether the settled adjustments of the open image are user state that may be synced to the rest of
+ * the selection. Unreconciled or untouched loads (including ephemeral camera defaults) never auto-sync; they
+ * only seed the baseline that later explicit edits are diffed against.
+ */
+function autoSyncDelta({
+  adjustmentLoadContext,
+  adjustments,
+  autoSync: autoSyncOptions,
+  previousBaseline,
+  selectedImage,
+}: ImageProcessingPersistenceInput): ImageProcessingPersistenceDecision['autoSync'] {
+  if (
+    !autoSyncOptions.enabled ||
+    !selectedImage?.isReady ||
+    !adjustmentLoadContext?.reconciled ||
+    !adjustmentLoadContext.dirty ||
+    previousBaseline?.path !== selectedImage.path
+  )
+    return null;
+  const otherPaths = autoSyncOptions.selectedPaths.filter((path) => path !== selectedImage.path);
+  if (!otherPaths.length) return null;
+
+  const delta: Partial<Adjustments> = {};
+  for (const key of Object.keys(adjustments) as Array<keyof Adjustments>) {
+    if (
+      autoSyncOptions.includedAdjustments.includes(key as string) &&
+      !structurallyEqual(adjustments[key], previousBaseline.adjustments[key])
+    ) {
+      (delta as Record<string, unknown>)[key] = structuredClone(adjustments[key]);
+    }
+  }
+  return Object.keys(delta).length ? { paths: otherPaths, adjustments: delta } : null;
+}
+
+export function decideImageProcessingPersistence(
+  input: ImageProcessingPersistenceInput,
+): ImageProcessingPersistenceDecision {
+  const { selectedImage, adjustmentLoadContext, adjustments } = input;
+  if (!selectedImage?.isReady || !adjustmentLoadContext?.reconciled) {
+    return { persisted: undefined, autoSync: null, nextBaseline: null };
+  }
+  return {
+    persisted: adjustmentsForPersistence(adjustmentLoadContext, adjustments),
+    autoSync: autoSyncDelta(input),
+    nextBaseline: { path: selectedImage.path, adjustments: structuredClone(adjustments) },
+  };
+}
+
 export function useImageProcessing(
   transformWrapperRef: any,
   prevAdjustmentsRef: React.RefObject<any>,
@@ -53,6 +130,7 @@ export function useImageProcessing(
 
   const selectedImage = useEditorStore((state) => state.selectedImage);
   const adjustments = useEditorStore((state) => state.adjustments);
+  const adjustmentLoadContext = useEditorStore((state) => state.adjustmentLoadContext);
   const previewOverride = useEditorStore((state) => state.previewOverride);
   const isWaveformVisible = useEditorStore((state) => state.isWaveformVisible);
   const displayRevision = useEditorStore((state) => state.displayRevision);
@@ -205,7 +283,7 @@ export function useImageProcessing(
 
           if (isWgpuRender(buffer)) {
             setEditor((state) => {
-              if (!state.interactivePatch) return state;
+              if (!state.interactivePatch) return {};
               if (state.interactivePatch.url) URL.revokeObjectURL(state.interactivePatch.url);
               return { interactivePatch: null };
             });
@@ -541,44 +619,39 @@ export function useImageProcessing(
       dragIdleTimer.current = setTimeout(() => {
         if (!immediate) render();
 
+        // Saving is scheduled by the store's explicit-edit actions; this only syncs settled user edits.
         const prev = prevAdjustmentsRef.current;
+        if (prev && prev.path === selectedImage.path && prev.adjustments === adjustments) return;
 
-        if (!prev || prev.path !== selectedImage.path) {
+        if (!prev || prev.path !== selectedImage.path || saveVideoLook(selectedImage.path, adjustments)) {
           prevAdjustmentsRef.current = { path: selectedImage.path, adjustments };
           return;
         }
 
-        const hasAdjustmentsChanged = prev.adjustments !== adjustments;
-
-        if (hasAdjustmentsChanged && saveVideoLook(selectedImage.path, adjustments)) {
-          prevAdjustmentsRef.current = { path: selectedImage.path, adjustments };
-          return;
+        if (AI_BASE_KEYS.some((key) => prev.adjustments[key] !== adjustments[key])) {
+          flushPendingSave(selectedImage.path).catch((err) => console.error('Failed to save AI adjustments:', err));
         }
 
-        if (hasAdjustmentsChanged) {
-          debouncedSave(selectedImage.path, adjustments);
-          if (AI_BASE_KEYS.some((key) => prev.adjustments[key] !== adjustments[key])) debouncedSave.flush();
-
-          const otherPaths = multiSelectedPaths.filter((p) => p !== selectedImage.path);
-          if (appSettings?.copyPasteSettings?.autoSync && otherPaths.length > 0) {
-            const delta: Partial<Adjustments> = {};
-            const includedKeys = appSettings?.copyPasteSettings?.includedAdjustments || COPYABLE_ADJUSTMENT_KEYS;
-            for (const key of Object.keys(adjustments) as Array<keyof Adjustments>) {
-              if (includedKeys.includes(key as string)) {
-                if (JSON.stringify(adjustments[key]) !== JSON.stringify(prev.adjustments[key])) {
-                  (delta as any)[key] = adjustments[key];
-                }
-              }
-            }
-            if (Object.keys(delta).length > 0) {
-              otherPaths.forEach((p) => globalImageCache.delete(p));
-              invoke(Invokes.ApplyAdjustmentsToPaths, { paths: otherPaths, adjustments: delta }).catch((err) => {
-                console.error('Failed to apply adjustments to multi-selection:', err);
-              });
-            }
-          }
-
-          prevAdjustmentsRef.current = { path: selectedImage.path, adjustments };
+        const context = useEditorStore.getState().adjustmentLoadContext;
+        if (!context?.reconciled) return;
+        prevAdjustmentsRef.current = { path: selectedImage.path, adjustments };
+        const autoSync = autoSyncDelta({
+          selectedImage,
+          adjustments,
+          adjustmentLoadContext: context,
+          previousBaseline: prev,
+          autoSync: {
+            enabled: appSettings?.copyPasteSettings?.autoSync === true,
+            includedAdjustments: appSettings?.copyPasteSettings?.includedAdjustments || COPYABLE_ADJUSTMENT_KEYS,
+            selectedPaths: multiSelectedPaths,
+          },
+        });
+        if (autoSync) {
+          const { paths: otherPaths, adjustments: delta } = autoSync;
+          otherPaths.forEach((p) => globalImageCache.delete(p));
+          invoke(Invokes.ApplyAdjustmentsToPaths, { paths: otherPaths, adjustments: delta }).catch((err) => {
+            console.error('Failed to apply adjustments to multi-selection:', err);
+          });
         }
       }, 50);
     }
@@ -589,6 +662,7 @@ export function useImageProcessing(
   }, [
     activeView,
     adjustments,
+    adjustmentLoadContext,
     previewOverride,
     selectedImage?.path,
     selectedImage?.isReady,

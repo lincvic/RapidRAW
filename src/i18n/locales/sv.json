@@ -779,6 +779,12 @@
     },
     "externalEdit": {
       "done": "Klart",
+      "errors": {
+        "cancelFailed": "Det gick inte att avbryta den föregående exporten för extern redigering.",
+        "notReady": "Källan för extern redigering är inte klar.",
+        "openFailed": "Det gick inte att öppna källan för extern redigering.",
+        "saveFailed": "Det gick inte att spara ändringarna före avslut."
+      },
       "exporting": "Exporterar…",
       "savesTo": "Extern redigering – sparas i"
     },
@@ -1015,6 +1021,9 @@
         "style": "Stil",
         "tool": "Verktyg"
       }
+    },
+    "saveErrors": {
+      "discarded": "Ändringarna i {{name}} kunde inte sparas och har tagits bort. {{error}}"
     },
     "snapshots": {
       "apply": "Tillämpa",

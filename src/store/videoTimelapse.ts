@@ -319,7 +319,7 @@ export const createTimelapse = async ({ paths, fps, deflicker, project: target }
     if (target && !isOpenProject(target)) await openProjectFile(target);
     const open = target && isOpenProject(target) ? getVideo().project : null;
     if (target && !open) return;
-    const look = await readSidecarLook(first);
+    const look = await readSidecarLook(first, photo);
     const shown = getCroppedDimensions(photo.width, photo.height, look?.orientationSteps ?? 0, look?.crop);
     const canvas = open?.settings ?? { ...settingsFor({ ...photo, ...shown }), fps: { num: fps, den: 1 } };
     const { fit, size } = framing(photo, shown, canvas);

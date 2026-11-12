@@ -779,6 +779,12 @@
     },
     "externalEdit": {
       "done": "Bitti",
+      "errors": {
+        "cancelFailed": "Önceki harici düzenleme dışa aktarımı iptal edilemedi.",
+        "notReady": "Harici düzenleme kaynağı hazır değil.",
+        "openFailed": "Harici düzenleme kaynağı açılamadı.",
+        "saveFailed": "Çıkmadan önce değişiklikler kaydedilemedi."
+      },
       "exporting": "Dışa aktarılıyor…",
       "savesTo": "Harici düzenleme — şuraya kaydedilir:"
     },
@@ -1015,6 +1021,9 @@
         "style": "Stil",
         "tool": "Araç"
       }
+    },
+    "saveErrors": {
+      "discarded": "{{name}} üzerindeki değişiklikler kaydedilemedi ve atıldı. {{error}}"
     },
     "snapshots": {
       "apply": "Uygula",

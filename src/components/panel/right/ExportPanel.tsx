@@ -110,6 +110,13 @@ const wholeNumberParser =
 const parseDpi = wholeNumberParser(MAX_EXPORT_DPI);
 const parseResizeValue = wholeNumberParser(MAX_RESIZE_VALUE);
 
+const currentEdit = () => {
+  const image = photoEditorImage();
+  return image?.isReady
+    ? { currentEditPath: image.path, currentEditAdjustments: useEditorStore.getState().adjustments }
+    : { currentEditPath: null, currentEditAdjustments: null };
+};
+
 export default function ExportPanel({
   exportState,
   multiSelectedPaths,
@@ -230,8 +237,6 @@ export default function ExportPanel({
     setOnConflict,
   } = useExportSettings();
 
-  const adjustmentsRef = useRef(useEditorStore.getState().adjustments);
-
   const [isAdvancedExpanded, setIsAdvancedExpanded] = useState(false);
   const exportPresets = appSettings?.exportPresets ?? [];
   const lastExportPath = lastUsedPreset(appSettings)?.lastExportPath ?? null;
@@ -330,7 +335,7 @@ export default function ExportPanel({
 
   const debouncedEstimateSize = useMemo(
     () =>
-      debounce(async (requestId, paths, currentAdj, currentPath, exportSettings, format) => {
+      debounce(async (requestId, paths, exportSettings, format) => {
         if (paths.length === 0 || !isVisible) {
           setEstimatedSize(null);
           setIsEstimating(false);
@@ -342,8 +347,7 @@ export default function ExportPanel({
             paths,
             exportSettings,
             outputFormat: format,
-            currentEditPath: currentPath || null,
-            currentEditAdjustments: currentAdj || null,
+            ...currentEdit(),
           });
           if (requestId !== estimateRequestIdRef.current || size === null) return;
           setEstimatedSize(size);
@@ -381,14 +385,7 @@ export default function ExportPanel({
     };
     const format = FILE_FORMATS.find((f: FileFormat) => f.id === fileFormat)?.extensions[0] || 'jpeg';
     const runEstimate = () =>
-      debouncedEstimateSize(
-        ++estimateRequestIdRef.current,
-        pathsToExport,
-        adjustmentsRef.current,
-        photoEditorImage()?.path,
-        exportSettings,
-        format,
-      );
+      debouncedEstimateSize(++estimateRequestIdRef.current, pathsToExport, exportSettings, format);
 
     runEstimate();
 
@@ -397,7 +394,6 @@ export default function ExportPanel({
       if (state.adjustments === prevAdjustments && state.originalSize === prevOriginalSize) return;
       prevAdjustments = state.adjustments;
       prevOriginalSize = state.originalSize;
-      adjustmentsRef.current = state.adjustments;
       runEstimate();
     });
 
@@ -629,8 +625,7 @@ export default function ExportPanel({
           baseOriginFolders: rootPaths,
           exportSettings,
           outputFormat: selectedFormat.extensions[0],
-          currentEditPath: photoEditorImage()?.path || null,
-          currentEditAdjustments: adjustmentsRef.current || null,
+          ...currentEdit(),
         });
       }
     } catch (error) {

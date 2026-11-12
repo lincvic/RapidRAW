@@ -1,11 +1,17 @@
 import { RefObject } from 'react';
 import { create } from 'zustand';
-import debounce from 'lodash.debounce';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'react-toastify';
 import i18n from 'i18next';
 import { Invokes } from '../types/invokes';
-import { Adjustments, INITIAL_ADJUSTMENTS, MaskContainer, CropGeometry, pickCropGeometry } from '../utils/adjustments';
+import {
+  Adjustments,
+  INITIAL_ADJUSTMENTS,
+  MaskContainer,
+  CROP_GEOMETRY_KEYS,
+  CropGeometry,
+  pickCropGeometry,
+} from '../utils/adjustments';
 import {
   SelectedImage,
   WaveformData,
@@ -27,6 +33,18 @@ import { HslMixerProperty } from '../utils/hslMixer';
 import { getCroppedDimensions } from '../utils/cropUtils';
 import { getDevicePixelRatio } from '../utils/displayScale';
 import type { SubjectBox } from '../utils/maskUtils';
+import type { AdjustmentLoadContext } from '../types/imageLoading';
+import {
+  cancelPendingHistory,
+  flushPendingSave,
+  flushPendingHistory,
+  restorePendingHistory,
+  scheduleHistory,
+  scheduleSave,
+  suspendPendingHistory,
+  type SuspendedHistoryToken,
+} from '../services/editorPersistence';
+import { persistenceSource, markAdjustmentLoadDirty, structurallyEqual } from '../utils/rafCameraDefaults';
 
 export type CenterMarker = 'vignette' | 'centre';
 
@@ -47,10 +65,49 @@ interface BaseRenderSize extends ImageDimensions {
 
 export type WgpuPhase = 'hidden' | 'arming' | 'live';
 
+// Adjustment state may only change through the focused actions below, never through the generic setter.
+type ProtectedEditorKey =
+  | 'adjustments'
+  | 'history'
+  | 'historySteps'
+  | 'historyLabels'
+  | 'historyIndex'
+  | 'adjustmentLoadContext'
+  | 'adjustmentReloadSnapshot'
+  | 'adjustmentLoadGeneration'
+  | 'adjustmentSessionGeneration';
+
+type EditorPatch = Omit<Partial<EditorState>, ProtectedEditorKey> & {
+  [Key in ProtectedEditorKey]?: never;
+};
+
+export interface AdjustmentSessionSnapshot {
+  adjustmentLoadContext: AdjustmentLoadContext | null;
+  adjustmentLoadGeneration: number;
+  adjustmentSessionGeneration: number;
+  adjustments: Adjustments;
+  history: (Adjustments | null)[];
+  historySteps: HistoryStep[];
+  historyLabels: string[];
+  historyIndex: number;
+  reloadId: number;
+  selectedImage: SelectedImage | null;
+  suspendedHistory: SuspendedHistoryToken | null;
+}
+
+interface ExplicitAdjustmentOptions {
+  /** A labelled action gets its own history step instead of merging with pending slider edits. */
+  label?: string;
+}
+
 interface EditorState {
   // Core Image & Adjustments
   selectedImage: SelectedImage | null;
   adjustments: Adjustments;
+  adjustmentLoadContext: AdjustmentLoadContext | null;
+  adjustmentLoadGeneration: number;
+  adjustmentSessionGeneration: number;
+  adjustmentReloadSnapshot: AdjustmentSessionSnapshot | null;
   previewOverride: Adjustments | null;
 
   // History State
@@ -129,11 +186,30 @@ interface EditorState {
   imageDefaults: ImageDefaults | null;
 
   // Actions
-  setEditor: (updater: Partial<EditorState> | ((state: EditorState) => Partial<EditorState>)) => void;
+  setEditor: (updater: EditorPatch | ((state: EditorState) => EditorPatch)) => void;
   pushHistory: (newAdjustments: Adjustments, label?: string) => void;
+  /** Installs the provisional metadata-stage state of the current unready image. */
+  beginAdjustmentLoad: (adjustments: Adjustments, context: AdjustmentLoadContext) => void;
+  /** Atomically installs the reconciled state, its single-entry history, and readiness. */
+  completeAdjustmentLoad: (
+    adjustments: Adjustments,
+    context: AdjustmentLoadContext,
+    selectedImage: SelectedImage,
+    dimensions: { originalSize: ImageDimensions },
+  ) => boolean;
+  /** Applies a user edit: marks a reconciled load dirty, schedules the save, and records history. */
+  applyExplicitAdjustments: (value: Adjustments, options?: ExplicitAdjustmentOptions) => void;
+  /** Applies an asynchronous backend result for the current image without recording a history step. */
+  applyAsyncAdjustments: (path: string, update: (current: Adjustments) => Adjustments) => void;
+  /** Makes the current image unready so the loader reloads backend-persisted adjustments. */
+  beginAdjustmentReload: (path: string, suspendedHistory?: SuspendedHistoryToken | null) => AdjustmentSessionSnapshot;
+  /** Installs a new unready image; only display data and provisional adjustments may be supplied. */
+  beginImageSelection: (selectedImage: SelectedImage, provisionalAdjustments?: Adjustments) => void;
+  restoreAdjustmentSession: (snapshot: AdjustmentSessionSnapshot) => void;
+  clearEditorSession: () => void;
   undo: () => void;
   redo: () => void;
-  resetHistory: (initialState: Adjustments, path?: string | null, withPersisted?: boolean) => void;
+  showVideoFrame: (frame: EditorPatch, initialState: Adjustments, path: string | null) => void;
   stashHistory: () => void;
   goToHistoryIndex: (index: number) => void;
 }
@@ -302,8 +378,10 @@ const showHistoryEntry = (index: number) => {
   useEditorStore.setState({
     historyIndex: index,
     adjustments: entry,
+    adjustmentLoadContext: markExplicitEdit(useEditorStore.getState().adjustmentLoadContext),
     historySteps: historySteps.map((step, i) => (i > index && i <= historyIndex ? { ...step, undoneAt } : step)),
   });
+  scheduleAdjustmentPersistence(useEditorStore.getState());
   loadHistoryEntry(index - 1);
   loadHistoryEntry(index + 1);
 };
@@ -345,9 +423,7 @@ const seedPersistedHistory = (path: string, base: Adjustments) => {
     .catch((err) => console.error('Failed to load edit history:', err));
 };
 
-export const debouncedSetHistory = debounce((newAdj: Adjustments, label?: string) => {
-  useEditorStore.getState().pushHistory(newAdj, label);
-}, 500);
+export const debouncedSetHistory = { flush: flushPendingHistory };
 
 const historyRecords = new WeakMap<Adjustments, HistoryRecord>();
 
@@ -361,26 +437,24 @@ export const takeHistoryRecord = (adjustments: Adjustments) => {
 };
 
 export const clearPersistedHistory = (path: string) => {
-  debouncedSetHistory.flush();
-  debouncedSave.flush();
-  return invoke(Invokes.HistoryClear, { path })
+  flushPendingHistory();
+  return flushPendingSave(path)
+    .then(() => invoke(Invokes.HistoryClear, { path }))
     .then(() => {
-      const { selectedImage, adjustments, resetHistory } = useEditorStore.getState();
-      if (selectedImage?.path === path) resetHistory(adjustments, path);
+      const { selectedImage, adjustments } = useEditorStore.getState();
+      if (selectedImage?.path !== path) return;
+      startHistory();
+      useEditorStore.setState(freshHistory(adjustments));
     })
     .catch((err) => toast.error(i18n.t('editor.history.clearFailed', { err: String(err) })));
 };
 
-export const debouncedSave = debounce((path: string, adjustmentsToSave: Adjustments) => {
-  invoke(Invokes.SaveMetadataAndUpdateThumbnail, {
-    path,
-    adjustments: adjustmentsToSave,
-    ...takeHistoryRecord(adjustmentsToSave),
-  }).catch((err) => {
-    console.error('Auto-save failed:', err);
-    toast.error(`Failed to save changes: ${err}`);
-  });
-}, 300);
+export const debouncedSave = {
+  flush() {
+    const path = useEditorStore.getState().selectedImage?.path;
+    if (path) return flushPendingSave(path).catch((err) => toast.error(`Failed to save changes: ${err}`));
+  },
+};
 
 type CanvasToolState = Pick<
   EditorState,
@@ -396,11 +470,76 @@ export const canvasToolState = (activeTool: Partial<CanvasToolState> = {}): Canv
   ...activeTool,
 });
 
+const cloneSession = ({ suspendedHistory, ...session }: AdjustmentSessionSnapshot): AdjustmentSessionSnapshot => ({
+  ...structuredClone(session),
+  suspendedHistory: suspendedHistory ? { ...suspendedHistory, value: structuredClone(suspendedHistory.value) } : null,
+});
+
+const emptyAdjustments = () => structuredClone(INITIAL_ADJUSTMENTS);
+const LOAD_GENERATION_KEY = '__rapidrawEditorLoadGeneration';
+type GenerationContext = AdjustmentLoadContext & { [LOAD_GENERATION_KEY]?: number };
+let nextReloadId = 0;
+
+const contextGeneration = (context: AdjustmentLoadContext): number | undefined =>
+  (context as GenerationContext)[LOAD_GENERATION_KEY];
+
+// Marking dirty clones the context, so an already-dirty load keeps its object during slider drags.
+const markExplicitEdit = (context: AdjustmentLoadContext | null): AdjustmentLoadContext | null =>
+  context?.reconciled && !context.dirty ? markAdjustmentLoadDirty(context) : context;
+
+// Like upstream, nothing is written while a slider drag is in progress; the settled value is saved when it ends.
+const scheduleAdjustmentPersistence = (state: EditorState) => {
+  if (!state.selectedImage?.isReady || state.isSliderDragging) return;
+  const persisted = persistenceSource(state.adjustmentLoadContext, state.adjustments);
+  if (persisted === undefined) return;
+  const history = takeHistoryRecord(state.adjustments);
+  if (history) scheduleSave(state.selectedImage.path, persisted, history);
+  else scheduleSave(state.selectedImage.path, persisted);
+};
+
+const CROP_GEOMETRY_KEY_SET = new Set<string>(CROP_GEOMETRY_KEYS);
+
+/**
+ * Edits made while the image was still loading survive its authoritative baseline, as they did before camera
+ * defaults existed. Crop geometry is never carried over: it was expressed against the provisional framing.
+ */
+const carryLoadingEdits = (
+  provisional: Adjustments | null | undefined,
+  current: Adjustments,
+  reconciled: Adjustments,
+): Adjustments | null => {
+  if (!provisional || current === provisional) return null;
+  const carried: Record<string, unknown> = {};
+  for (const key of Object.keys(current)) {
+    if (CROP_GEOMETRY_KEY_SET.has(key) || structurallyEqual(current[key], provisional[key])) continue;
+    carried[key] = structuredClone(current[key]);
+  }
+  return Object.keys(carried).length > 0 ? ({ ...reconciled, ...carried } as Adjustments) : null;
+};
+
+const reseedCropSession = (state: EditorState, path: string | null, adjustments: Adjustments) =>
+  state.cropSessionSnapshot ? { cropSessionSnapshot: { path, geometry: pickCropGeometry(adjustments) } } : {};
+
+const freezeGraph = <T>(value: T): T => {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.values(value).forEach((entry) => freezeGraph(entry));
+    Object.freeze(value);
+  }
+  return value;
+};
+
 export const useEditorStore = create<EditorState>((set, get) => ({
   selectedImage: null,
-  adjustments: INITIAL_ADJUSTMENTS,
+  adjustments: emptyAdjustments(),
+  adjustmentLoadContext: null,
+  adjustmentLoadGeneration: 0,
+  adjustmentSessionGeneration: 0,
+  adjustmentReloadSnapshot: null,
   previewOverride: null,
-  ...freshHistory(INITIAL_ADJUSTMENTS),
+  history: [],
+  historySteps: [],
+  historyLabels: [],
+  historyIndex: -1,
 
   finalPreviewUrl: null,
   uncroppedAdjustedPreviewUrl: null,
@@ -465,15 +604,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   patchesSentToBackend: new Map<string, unknown>(),
   shownBoxes: {},
 
-  setEditor: (updater) => set((state) => (typeof updater === 'function' ? updater(state) : updater)),
+  setEditor: (updater) => {
+    const wasSliderDragging = get().isSliderDragging;
+    set((state) => (typeof updater === 'function' ? updater(state) : updater));
+    if (wasSliderDragging && !get().isSliderDragging) scheduleAdjustmentPersistence(get());
+  },
 
   pushHistory: (newAdj, label) => {
     pendingStep = null;
     set((state) => {
+      const previous = state.history[state.historyIndex];
       const newHistory = state.history.slice(0, state.historyIndex + 1);
       const newLabels = state.historyLabels.slice(0, state.historyIndex + 1);
       const newSteps = state.historySteps.slice(0, state.historyIndex + 1);
-      newLabels.push(label || describeHistoryChange(state.history[state.historyIndex]!, newAdj));
+      newLabels.push(label || (previous ? describeHistoryChange(previous, newAdj) : ''));
       newHistory.push(newAdj);
       newSteps.push({ time: Date.now() });
       if (newHistory.length > MAX_HISTORY) {
@@ -490,6 +634,262 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     });
   },
 
+  beginAdjustmentLoad: (adjustments, context) => {
+    const state = get();
+    if (!state.selectedImage || state.selectedImage.isReady) return;
+    cancelPendingHistory();
+    startHistory();
+    historyPath = state.selectedImage.path;
+    const nextAdjustments = structuredClone(adjustments);
+    const generation = state.adjustmentLoadGeneration + 1;
+    const nextContext: GenerationContext = {
+      ...structuredClone(context),
+      dirty: false,
+      reconciled: false,
+      sourceKind: null,
+      [LOAD_GENERATION_KEY]: generation,
+    };
+    set({
+      adjustments: nextAdjustments,
+      adjustmentLoadContext: nextContext,
+      adjustmentLoadGeneration: generation,
+      history: [nextAdjustments],
+      historySteps: [{}],
+      historyLabels: [''],
+      historyIndex: 0,
+    });
+  },
+
+  completeAdjustmentLoad: (adjustments, context, selectedImage, dimensions) => {
+    const current = get();
+    const currentImage = current.selectedImage;
+    if (
+      currentImage?.path !== selectedImage.path ||
+      currentImage.isReady ||
+      !context.reconciled ||
+      context.sourceKind === null ||
+      contextGeneration(context) !== current.adjustmentLoadGeneration
+    ) {
+      return false;
+    }
+
+    cancelPendingHistory();
+    const nextAdjustments = structuredClone(adjustments);
+    let completed = false;
+    let carriedEdits = false;
+    let seedHistory = false;
+    set((state) => {
+      if (
+        state.selectedImage?.path !== selectedImage.path ||
+        state.selectedImage.isReady ||
+        contextGeneration(context) !== state.adjustmentLoadGeneration
+      ) {
+        return {};
+      }
+      completed = true;
+      const carried = carryLoadingEdits(state.history[0], state.adjustments, nextAdjustments);
+      carriedEdits = carried !== null;
+      const nextContext = { ...structuredClone(context), dirty: carriedEdits };
+      const finalAdjustments = carried ?? nextAdjustments;
+      const restored = carried ? null : restoreStoredHistory(selectedImage.path, nextAdjustments);
+      seedHistory = !restored;
+      // Display placeholders stay visible until the first render of the reconciled state replaces them.
+      return {
+        adjustments: finalAdjustments,
+        adjustmentLoadContext: nextContext,
+        adjustmentLoadGeneration: state.adjustmentLoadGeneration + 1,
+        adjustmentReloadSnapshot: null,
+        history: carried ? [nextAdjustments, carried] : [nextAdjustments],
+        historySteps: carried ? [{}, { time: Date.now() }] : [{}],
+        historyLabels: carried ? ['', describeHistoryChange(nextAdjustments, carried)] : [''],
+        historyIndex: carried ? 1 : 0,
+        ...restored,
+        originalSize: structuredClone(dimensions.originalSize),
+        selectedImage: {
+          ...state.selectedImage,
+          ...structuredClone(selectedImage),
+          isReady: true,
+          sourceKind: nextContext.sourceKind,
+        },
+        ...reseedCropSession(state, selectedImage.path, finalAdjustments),
+      };
+    });
+    if (seedHistory) seedPersistedHistory(selectedImage.path, nextAdjustments);
+    if (carriedEdits) scheduleAdjustmentPersistence(get());
+    return completed;
+  },
+
+  applyExplicitAdjustments: (value, options = {}) => {
+    const state = get();
+    if (value === state.adjustments) return;
+    const { label } = options;
+    if (label) flushPendingHistory();
+    const sessionGeneration = state.adjustmentSessionGeneration;
+    set((current) => ({
+      adjustments: value,
+      adjustmentLoadContext: markExplicitEdit(current.adjustmentLoadContext),
+      ...(current.showOriginal ? { showOriginal: false, previewOverride: null } : {}),
+    }));
+    scheduleAdjustmentPersistence(get());
+    scheduleHistory(value, (entry) => {
+      const active = useEditorStore.getState();
+      if (active.adjustmentSessionGeneration === sessionGeneration) active.pushHistory(entry, label);
+    });
+    if (label) flushPendingHistory();
+  },
+
+  applyAsyncAdjustments: (path, update) => {
+    const state = get();
+    if (state.selectedImage?.path !== path) return;
+    const next = update(state.adjustments);
+    if (next === state.adjustments) return;
+    // A result that changes persisted content is saved like an edit; a pure refresh only re-renders.
+    const changesContent = !structurallyEqual(next, state.adjustments);
+    set((current) => ({
+      adjustments: next,
+      ...(changesContent ? { adjustmentLoadContext: markExplicitEdit(current.adjustmentLoadContext) } : {}),
+    }));
+    if (changesContent) scheduleAdjustmentPersistence(get());
+  },
+
+  beginAdjustmentReload: (path, providedHistory) => {
+    const state = get();
+    if (state.selectedImage?.path !== path || !state.selectedImage.isReady || state.adjustmentReloadSnapshot !== null) {
+      if (state.adjustmentReloadSnapshot) return cloneSession(state.adjustmentReloadSnapshot);
+      return {
+        adjustmentLoadContext: structuredClone(state.adjustmentLoadContext),
+        adjustmentLoadGeneration: state.adjustmentLoadGeneration,
+        adjustmentSessionGeneration: state.adjustmentSessionGeneration,
+        adjustments: structuredClone(state.adjustments),
+        history: structuredClone(state.history),
+        historySteps: structuredClone(state.historySteps),
+        historyLabels: [...state.historyLabels],
+        historyIndex: state.historyIndex,
+        reloadId: 0,
+        selectedImage: structuredClone(state.selectedImage),
+        suspendedHistory: null,
+      };
+    }
+
+    const currentHistory = suspendPendingHistory();
+    const suspendedHistory =
+      currentHistory && (!providedHistory || currentHistory.generation >= providedHistory.generation)
+        ? currentHistory
+        : (providedHistory ?? null);
+    const snapshot: AdjustmentSessionSnapshot = freezeGraph({
+      adjustmentLoadContext: structuredClone(state.adjustmentLoadContext),
+      adjustmentLoadGeneration: state.adjustmentLoadGeneration,
+      adjustmentSessionGeneration: state.adjustmentSessionGeneration,
+      adjustments: structuredClone(state.adjustments),
+      history: structuredClone(state.history),
+      historySteps: structuredClone(state.historySteps),
+      historyLabels: [...state.historyLabels],
+      historyIndex: state.historyIndex,
+      reloadId: ++nextReloadId,
+      selectedImage: structuredClone(state.selectedImage),
+      suspendedHistory,
+    });
+
+    startHistory();
+    set({
+      adjustmentLoadContext: null,
+      adjustmentLoadGeneration: state.adjustmentLoadGeneration + 1,
+      adjustmentSessionGeneration: state.adjustmentSessionGeneration + 1,
+      adjustmentReloadSnapshot: snapshot,
+      history: [],
+      historySteps: [],
+      historyLabels: [],
+      historyIndex: -1,
+      selectedImage: {
+        ...state.selectedImage,
+        isReady: false,
+        sourceKind: null,
+      },
+    });
+    return cloneSession(snapshot);
+  },
+
+  beginImageSelection: (selectedImage, provisionalAdjustments) => {
+    cancelPendingHistory();
+    startHistory();
+    historyPath = null;
+    set((state) => ({
+      adjustments: provisionalAdjustments ? structuredClone(provisionalAdjustments) : emptyAdjustments(),
+      adjustmentLoadContext: null,
+      adjustmentLoadGeneration: state.adjustmentLoadGeneration + 1,
+      adjustmentSessionGeneration: state.adjustmentSessionGeneration + 1,
+      adjustmentReloadSnapshot: null,
+      history: [],
+      historySteps: [],
+      historyLabels: [],
+      historyIndex: -1,
+      selectedImage: {
+        ...structuredClone(selectedImage),
+        isReady: false,
+        sourceKind: null,
+      },
+    }));
+  },
+
+  restoreAdjustmentSession: (snapshot) => {
+    const state = get();
+    const activeSnapshot = state.adjustmentReloadSnapshot;
+    if (!activeSnapshot || activeSnapshot.reloadId !== snapshot.reloadId) return;
+    const restoredSessionGeneration =
+      Math.max(state.adjustmentSessionGeneration, activeSnapshot.adjustmentSessionGeneration) + 1;
+    const restoredAdjustments = structuredClone(activeSnapshot.adjustments);
+    set({
+      adjustmentLoadContext: structuredClone(activeSnapshot.adjustmentLoadContext),
+      adjustmentLoadGeneration: Math.max(state.adjustmentLoadGeneration, activeSnapshot.adjustmentLoadGeneration) + 1,
+      adjustmentSessionGeneration: restoredSessionGeneration,
+      adjustmentReloadSnapshot: null,
+      adjustments: restoredAdjustments,
+      history: structuredClone(activeSnapshot.history),
+      historySteps: structuredClone(activeSnapshot.historySteps),
+      historyLabels: [...activeSnapshot.historyLabels],
+      historyIndex: activeSnapshot.historyIndex,
+      selectedImage: structuredClone(activeSnapshot.selectedImage),
+      ...reseedCropSession(state, activeSnapshot.selectedImage?.path ?? null, restoredAdjustments),
+    });
+    restorePendingHistory(activeSnapshot.suspendedHistory, (entry) => {
+      const active = useEditorStore.getState();
+      if (active.adjustmentSessionGeneration === restoredSessionGeneration) active.pushHistory(entry);
+    });
+  },
+
+  clearEditorSession: () => {
+    cancelPendingHistory();
+    startHistory();
+    historyPath = null;
+    set((state) => ({
+      selectedImage: null,
+      adjustments: emptyAdjustments(),
+      adjustmentLoadContext: null,
+      adjustmentLoadGeneration: state.adjustmentLoadGeneration + 1,
+      adjustmentSessionGeneration: state.adjustmentSessionGeneration + 1,
+      adjustmentReloadSnapshot: null,
+      history: [],
+      historySteps: [],
+      historyLabels: [],
+      historyIndex: -1,
+      previewOverride: null,
+      finalPreviewUrl: null,
+      uncroppedAdjustedPreviewUrl: null,
+      interactivePatch: null,
+      histogram: null,
+      waveform: null,
+      activeMaskContainerId: null,
+      activeMaskId: null,
+      activeAiPatchContainerId: null,
+      activeAiSubMaskId: null,
+      ...canvasToolState(),
+      activeRelightLightId: null,
+      patchesSentToBackend: new Map<string, unknown>(),
+    }));
+  },
+
+  // Undo, redo, and history navigation are explicit user actions: a reconciled load becomes dirty, and the
+  // pending slider snapshot is committed first so it stays reachable through redo.
   undo: () => {
     debouncedSetHistory.flush();
     showHistoryEntry(historyTarget(get()) - 1);
@@ -500,23 +900,21 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     showHistoryEntry(historyTarget(get()) + 1);
   },
 
-  resetHistory: (initialState, path, withPersisted) => {
+  showVideoFrame: (frame, initialState, path) => {
+    cancelPendingHistory();
     startHistory();
-    if (path !== undefined) historyPath = path;
+    historyPath = path;
     const restored = path ? restoreStoredHistory(path, initialState) : null;
     set((state) => ({
+      ...frame,
       ...(restored ?? freshHistory(initialState)),
+      adjustmentLoadContext: null,
+      adjustmentLoadGeneration: state.adjustmentLoadGeneration + 1,
+      adjustmentSessionGeneration: state.adjustmentSessionGeneration + 1,
+      adjustmentReloadSnapshot: null,
       adjustments: initialState,
-      ...(state.cropSessionSnapshot
-        ? {
-            cropSessionSnapshot: {
-              path: state.selectedImage?.path ?? null,
-              geometry: pickCropGeometry(initialState),
-            },
-          }
-        : {}),
+      ...reseedCropSession(state, frame.selectedImage?.path ?? null, initialState),
     }));
-    if (withPersisted && path && !restored) seedPersistedHistory(path, initialState);
   },
 
   stashHistory: () => {

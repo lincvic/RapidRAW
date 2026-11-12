@@ -1,6 +1,5 @@
 import React, { useEffect, useState, useRef, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { invoke } from '@tauri-apps/api/core';
 import { List, useListCallbackRef } from 'react-window';
 import {
   Loader2,
@@ -20,7 +19,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import clsx from 'clsx';
-import { Invokes } from '../../../types/invokes';
+import { generateEffectivePreviewForPath } from '../../../services/imagePreviews';
 import { ImageFile, ImageFlag } from '../../../types/library';
 import { ThumbnailAspectRatio } from '../../../types/settings';
 import FlagToggles from './FlagToggles';
@@ -274,54 +273,25 @@ function CullingPreview({
     setIsLoading(true);
     setHighResSrc(null);
 
-    const fetchPreviewWithAdjustments = async () => {
+    const fetchEffectivePreview = async () => {
       try {
-        const metadata = await invoke<{ adjustments?: unknown } | null>(Invokes.LoadMetadata, { path: image.path });
-        if (!active) return;
-
-        const adjustments = metadata?.adjustments ?? null;
-
-        const bytes = await invoke<Uint8Array>(Invokes.GeneratePreviewForPath, {
-          path: image.path,
-          jsAdjustments: adjustments,
-        });
+        const bytes = await generateEffectivePreviewForPath(image.path);
         if (!active) return;
 
         const blob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
         const localBlobUrl = URL.createObjectURL(blob);
-
         setPreview(image.path, localBlobUrl, safeThumbKey);
-
-        if (active) {
-          setHighResSrc(localBlobUrl);
-          setIsLoading(false);
-        }
+        setHighResSrc(localBlobUrl);
       } catch (err) {
-        console.error('Error loading culling preview with adjustments:', err);
-
-        if (active) {
-          try {
-            const fallbackBytes = await invoke<Uint8Array>(Invokes.GeneratePreviewForPath, {
-              path: image.path,
-              jsAdjustments: null,
-            });
-            if (!active) return;
-            const blob = new Blob([new Uint8Array(fallbackBytes)], { type: 'image/jpeg' });
-            const localBlobUrl = URL.createObjectURL(blob);
-
-            setPreview(image.path, localBlobUrl, safeThumbKey);
-            setHighResSrc(localBlobUrl);
-          } catch (fallbackErr) {
-            console.error('Fallback preview generation also failed:', fallbackErr);
-          }
-          setIsLoading(false);
-        }
+        console.error('Error loading effective culling preview:', err);
+      } finally {
+        if (active) setIsLoading(false);
       }
     };
 
     let dequeue: (() => void) | undefined;
     const delayTimeout = setTimeout(() => {
-      dequeue = queuePreview(fetchPreviewWithAdjustments);
+      dequeue = queuePreview(fetchEffectivePreview);
     }, 200);
 
     return () => {

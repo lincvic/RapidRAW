@@ -33,6 +33,7 @@ import Switch from '../../ui/Switch';
 import Dropdown from '../../ui/Dropdown';
 import { TextVariants, TextColors, TextWeights } from '../../../types/typography';
 import { Invokes } from '../../../types/invokes';
+import { generateExplicitPreviewForPath } from '../../../services/imagePreviews';
 import { getDefaultAdjustmentsFor } from '../../../utils/developDefaults';
 import type { OverlayMode } from '../../../types/editor';
 import { useLibraryStore } from '../../../store/useLibraryStore';
@@ -318,9 +319,7 @@ export default function TetheringPanel({ onLibraryRefresh, onImageSelect }: Teth
 
     if (showGhostImage && lastCapturedPath) {
       getDefaultAdjustmentsFor(lastCapturedPath)
-        .then((jsAdjustments) =>
-          invoke<Uint8Array>(Invokes.GeneratePreviewForPath, { path: lastCapturedPath, jsAdjustments }),
-        )
+        .then((jsAdjustments) => generateExplicitPreviewForPath(lastCapturedPath, jsAdjustments))
         .then((bytes) => {
           if (active) {
             const blob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
